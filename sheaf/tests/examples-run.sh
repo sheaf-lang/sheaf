@@ -130,8 +130,9 @@ validate_nanoGPT_sample () {
     if ! grep -q -- "Generating 500 tokens..." "$stdout"; then
         echo "FAIL: 'Generating 500 tokens...' missing"; return 0
     fi
-    if ! grep -Eq -- 'jit: compiling gpt-forward \[|jit: gpt-forward \(cached\)' "$stderr"; then
-        echo "FAIL: gpt-forward did not compile through JIT"; return 0
+    # gpt-forward is inlined into generate-token, which must run compiled.
+    if ! grep -Eq -- 'jit: compiling generate-token \[|jit: generate-token \(cached\)' "$stderr"; then
+        echo "FAIL: generate-token did not compile through JIT"; return 0
     fi
     local sep_count
     sep_count="$(grep -c -- '^---$' "$stdout" || true)"
