@@ -137,11 +137,12 @@ impl IreeSession {
             let device_override = crate::core::config::device_override();
             let driver_names: Vec<&str> = match device_override {
                 Some("cpu") => vec!["local-task"],
-                Some(d) => vec![d, "local-task"],
+                Some(d) => vec![d],
                 None => vec!["cuda", "metal", "vulkan", "local-task"],
             };
             let mut device: *mut iree_hal_device_t = std::ptr::null_mut();
             let mut chosen_driver = "";
+            let mut last_error = String::new();
             for name in &driver_names {
                 let driver = iree_string_view_t::from_utf8(name);
                 let status =
@@ -149,16 +150,20 @@ impl IreeSession {
                 if iree_status_is_ok(status) {
                     chosen_driver = name;
                     break;
-                } else if crate::core::config::verbosity() >= 2 {
-                    sheaf_msg!("jit: driver '{}' not available", name);
+                }
+                last_error = status_message(status);
+                iree_status_free(status);
+                if crate::core::config::verbosity() >= 2 {
+                    sheaf_msg!("jit: driver '{}' not available: {}", name, last_error);
                 }
             }
             if device.is_null() {
                 iree_runtime_instance_release(instance);
-                let tried = driver_names.join(", ");
-                return Err(iree_err(&format!(
-                    "failed to create IREE device (tried: {})", tried
-                )));
+                // An explicit --device is never replaced by another backend.
+                return Err(iree_err(&match device_override {
+                    Some(requested) => format!("device '{requested}' is not available: {last_error}"),
+                    None => format!("failed to create IREE device (tried: {})", driver_names.join(", ")),
+                }));
             }
             let backend = match chosen_driver {
                 "metal" => "metal-spirv",
@@ -182,7 +187,11 @@ impl IreeSession {
                         "vulkan" => "Vulkan GPU".to_string(),
                         other => other.to_string(),
                     };
-                    sheaf_msg!("sheaf: running on {}", display);
+                    if device_override.is_none() && chosen_driver == "local-task" {
+                        sheaf_msg!("sheaf: no GPU found, running on CPU");
+                    } else if crate::core::config::verbosity() >= 1 {
+                        sheaf_msg!("sheaf: running on {}", display);
+                    }
                 }
             }
 

@@ -968,6 +968,22 @@ fn builtin_registration_uses_catalogue_names_and_aliases() {
 }
 
 #[test]
+fn requested_device_is_never_replaced_and_runs_quietly() {
+    let binary = std::env::var_os("SHEAF_TEST_BINARY").expect("declared Bazel binary");
+    let expression = "(defn twice [x] (* x 2.0)) (print (twice (ones [2])))";
+    let run = |args: &[&str]| std::process::Command::new(&binary).args(args).arg("-c").arg(expression)
+        .output().expect("execute declared Bazel binary");
+    let output = run(&["--device", "cpu"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
+    let output = run(&["--device", "cpu", "-v"]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("sheaf: running on CPU"));
+    let output = run(&["--device", "no-such-driver"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("device 'no-such-driver' is not available"));
+}
+
+#[test]
 fn jit_strict_cli_and_notice_dedup() {
     let binary = std::env::var_os("SHEAF_TEST_BINARY").expect("declared Bazel binary");
     let expression = "(defn limited [x] (+ x (sum (tensor (map (fn [v] (* v v)) '[1.0 2.0]))))) (limited (ones [2])) (limited (ones [2]))";
