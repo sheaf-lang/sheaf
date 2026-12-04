@@ -678,6 +678,32 @@ fn distribute_fn_adjoint_named(
                     let db_ub = maybe_unbroadcast(sym(&db), &args[1], shapes, bindings);
                     acc_arg(&args[1], db_ub, adj_names, bindings);
                 }
+            } else if let (2, Some(a_shape), Some(b_shape)) =
+                (b_ndim, arg_shape(&args[0], shapes), arg_shape(&args[1], shapes))
+            {
+                // A matrix right operand sees every leading row of the left one, so its
+                // gradient is a single [K, N] product over the flattened rows.
+                let (k, n) = (b_shape[0], b_shape[1]);
+                let rows: i64 = a_shape[..a_shape.len() - 1].iter().product();
+                let (a_rows, adj_rows) = if a_ndim == 2 {
+                    (args[0].clone(), adj.clone())
+                } else {
+                    let a_rows = emit_binding(bindings, call("reshape", vec![args[0].clone(), shape_vec(&[rows, k])]));
+                    let adj_rows = emit_binding(bindings, call("reshape", vec![adj.clone(), shape_vec(&[rows, n])]));
+                    (sym(&a_rows), sym(&adj_rows))
+                };
+                // IREE on Metal is much faster with the larger free dimension on the
+                // left (lm_head weight gradient: 120 ms vs 7.7 ms, issue #18). The
+                // transposes fold into the dot_general.
+                let db = if n > k {
+                    let gt = emit_binding(bindings, call("swapaxes", vec![adj_rows, CompiledExpr::Integer(0), CompiledExpr::Integer(1)]));
+                    let dbt = emit_binding(bindings, call("@", vec![sym(&gt), a_rows]));
+                    emit_binding(bindings, call("swapaxes", vec![sym(&dbt), CompiledExpr::Integer(0), CompiledExpr::Integer(1)]))
+                } else {
+                    let at = emit_binding(bindings, call("swapaxes", vec![a_rows, CompiledExpr::Integer(0), CompiledExpr::Integer(1)]));
+                    emit_binding(bindings, call("@", vec![sym(&at), adj_rows]))
+                };
+                acc_arg(&args[1], sym(&db), adj_names, bindings);
             } else {
                 let at = emit_binding(bindings, call("swapaxes", vec![
                     args[0].clone(), CompiledExpr::Integer(-1), CompiledExpr::Integer(-2),
