@@ -167,6 +167,7 @@ fn builtin_len(args: &[Value], _kw: &BTreeMap<String, Value>) -> R {
         Value::List(items) => Ok(Value::Int(items.len() as i64)),
         Value::Dict(map) => Ok(Value::Int(map.len() as i64)),
         Value::String(s) => Ok(Value::Int(s.len() as i64)),
+        Value::ArrayFile(array) => Ok(Value::Int(array.rows()? as i64)),
         _ => Err(runtime_error(format!("len: expected collection, got {}", args[0].type_name()))),
     }
 }

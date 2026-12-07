@@ -526,7 +526,9 @@ impl CompilerContext {
         name: &str,
         loc: &crate::core::error::SourceLocation,
     ) -> SheafResult<()> {
+        // The parser rewrites the `start:end` syntax into a call to `__slice__`.
         if !self.allow_internal_ops
+            && name != crate::core::signature::OpId::SliceRange.name()
             && crate::core::signature::OpId::resolve(name).is_some_and(|op| !op.is_public()) {
             return Err(SheafError::Compile {
                 message: format!("{name}: internal operation cannot be referenced in source"),

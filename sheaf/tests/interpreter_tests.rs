@@ -253,6 +253,57 @@ fn test_io_safetensors_roundtrip() {
 }
 
 #[test]
+fn test_io_array_files() {
+    use sheaf_compiler::interpreter::value::Value;
+
+    let dir = std::env::temp_dir().join(format!("sheaf_io_arrays_{}", std::process::id()));
+    struct Guard<'a>(&'a std::path::Path);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0);
+        }
+    }
+    let _cleanup = Guard(&dir);
+    let npy = dir.join("x.npy");
+    let bin = dir.join("tokens.bin");
+
+    let src = format!(
+        r#"
+        (let [x      (reshape (arange 12) '[4 3])
+              _      (io "save" "{npy}" x)
+              _      (io "save" "{bin}" (arange 10) :u16)
+              a      (io "load" "{npy}")
+              t      (io "load" "{bin}" :u16)
+              i      1
+              j      3]
+          [(len a) (a 2) (a i:j) (len t) (t 7) (t 2:5)])
+        "#,
+        npy = npy.display(),
+        bin = bin.display(),
+    );
+    let val = eval_exprs(&src).expect("array file eval failed");
+    let Value::List(items) = val else { panic!("expected a list, got {}", val.type_name()) };
+    let rendered: Vec<String> = items.iter().map(|item| item.to_string()).collect();
+    assert_eq!(rendered[0], "4");
+    assert_eq!(rendered[1], "[6 7 8]");
+    assert_eq!(rendered[2], "[[3 4 5]\n [6 7 8]]");
+    assert_eq!(rendered[3], "10");
+    assert_eq!(rendered[4], "7");
+    assert_eq!(rendered[5], "[2 3 4]");
+    assert_eq!(std::fs::metadata(&bin).unwrap().len(), 20);
+
+    for (src, message) in [
+        (format!(r#"((io "load" "{}") 4)"#, npy.display()), "out of bounds"),
+        (format!(r#"((io "load" "{}") 2:5)"#, npy.display()), "out of bounds"),
+        (format!(r#"(io "load" "{}")"#, bin.display()), "need a dtype"),
+        (format!(r#"(io "save" "{}" [1 300] :u8)"#, bin.display()), "not a valid u8"),
+    ] {
+        let error = eval_exprs(&src).expect_err(&src).to_string();
+        assert!(error.contains(message), "{src}: unexpected error {error}");
+    }
+}
+
+#[test]
 fn dot_operations_preserve_tensor_dtypes() {
     use sheaf_compiler::core::dtype::ElementType;
     use sheaf_compiler::interpreter::value::Value;

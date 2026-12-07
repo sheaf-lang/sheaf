@@ -268,5 +268,7 @@ fn format_value(val: &Value, level: TraceLevel) -> String {
             };
             format!("f32[{}] ({}, device)", shape_str, mem)
         }
+        Value::Slice { start, end } => format!("{}:{}", start, end),
+        Value::ArrayFile(array) => array.short_desc(),
     }
 }

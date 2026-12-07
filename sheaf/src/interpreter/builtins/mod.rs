@@ -46,6 +46,19 @@ pub fn register_builtins(env: &mut Env) {
     register_native_builtin(env, OpId::StopGradient, builtin_stop_gradient);
 }
 
+/// Integer value of an int or a scalar tensor holding a whole number.
+pub(crate) fn scalar_integer(value: &Value, name: &str) -> Result<i64, SheafError> {
+    let value = value.ensure_host_cow()?;
+    if let Value::Int(n) = &*value { return Ok(*n); }
+    if !matches!(&*value, Value::Tensor { dtype: Dtype::Bool, .. })
+        && let Some(n) = value.to_f64()
+        && n.is_finite() && n.fract() == 0.0
+        && (-9223372036854775808.0..9223372036854775808.0).contains(&n) {
+        return Ok(n as i64);
+    }
+    Err(runtime_error(format!("{name}: expected an integer")))
+}
+
 fn register_native_builtin(env: &mut Env, op: OpId, func: BuiltinFnPtr) {
     for name in std::iter::once(op.name()).chain(op.aliases().iter().copied()) {
         env.set_builtin(name, func);

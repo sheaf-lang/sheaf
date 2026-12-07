@@ -5,6 +5,7 @@
 
 use crate::core::ast::{SheafValue, SourceLocation};
 use crate::core::error::{SheafError, SheafResult};
+use crate::core::signature::OpId;
 use std::rc::Rc;
 
 #[cfg(all(test, not(cargo_source_prelude)))]
@@ -48,6 +49,32 @@ enum Token {
     String(String),
     Boolean(bool),
     Nil,
+    /// Row range `start:end`
+    Slice(SliceBound, SliceBound),
+}
+
+/// Bound of a `start:end` range: an integer literal or a symbol.
+#[derive(Debug, Clone, PartialEq)]
+enum SliceBound {
+    Integer(i64),
+    Symbol(String),
+}
+
+impl SliceBound {
+    fn parse(text: &str) -> Option<Self> {
+        if let Ok(n) = text.parse::<i64>() {
+            return Some(Self::Integer(n));
+        }
+        let starts_like_name = text.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_');
+        (starts_like_name && !text.contains(':')).then(|| Self::Symbol(text.to_string()))
+    }
+
+    fn into_value(self, location: SourceLocation) -> SheafValue {
+        match self {
+            Self::Integer(n) => SheafValue::Integer(n, location),
+            Self::Symbol(s) => SheafValue::Symbol(s, location),
+        }
+    }
 }
 
 /// Token with source location
@@ -223,6 +250,13 @@ impl Tokenizer {
         }
         if let Ok(x) = s.parse::<f64>() {
             return Ok(Token::Float(x));
+        }
+
+        // Try to parse as a range (100:200, i:j)
+        if let Some((start, end)) = s.split_once(':')
+            && let (Some(start), Some(end)) = (SliceBound::parse(start), SliceBound::parse(end))
+        {
+            return Ok(Token::Slice(start, end));
         }
 
         // Otherwise it's a symbol
@@ -411,6 +445,18 @@ impl Parser {
             Token::String(s) => Ok(SheafValue::String(s, token.location)),
             Token::Boolean(b) => Ok(SheafValue::Boolean(b, token.location)),
             Token::Nil => Ok(SheafValue::Nil(token.location)),
+            // Desugar start:end -> (__slice__ start end)
+            Token::Slice(start, end) => {
+                let loc = token.location;
+                Ok(SheafValue::List(
+                    vec![
+                        SheafValue::Symbol(OpId::SliceRange.name().to_string(), loc.clone()),
+                        start.into_value(loc.clone()),
+                        end.into_value(loc.clone()),
+                    ],
+                    loc,
+                ))
+            }
             Token::RParen | Token::RBracket | Token::RBrace => {
                 let closing = match token.token {
                     Token::RParen => ")",

@@ -225,3 +225,20 @@ fn test_parse_commas_as_whitespace() {
         _ => panic!("Expected vector"),
     }
 }
+
+#[test]
+fn test_parse_slice_range() {
+    let exprs = parse("(x 100:200 i:j)", "<test>").unwrap();
+    let SheafValue::List(elems, _) = &exprs[0] else { panic!("Expected list") };
+    for (elem, start, end) in [(&elems[1], "100", "200"), (&elems[2], "i", "j")] {
+        let SheafValue::List(range, _) = elem else { panic!("Expected a desugared range") };
+        assert!(range[0].is_symbol("__slice__"));
+        assert_eq!(range[1].to_string(), start);
+        assert_eq!(range[2].to_string(), end);
+    }
+
+    // Keywords and lone colons are not ranges
+    let exprs = parse("(x :a a: :b:c)", "<test>").unwrap();
+    let SheafValue::List(elems, _) = &exprs[0] else { panic!("Expected list") };
+    assert!(elems[1..].iter().all(|elem| !matches!(elem, SheafValue::List(..))));
+}

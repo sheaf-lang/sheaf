@@ -5,6 +5,7 @@
 
 use crate::core::expr::CompiledExpr;
 use crate::core::error::SheafError;
+use crate::interpreter::array_file::ArrayFile;
 pub use crate::core::dtype::ElementType as Dtype;
 use crate::runtime::iree_session::DeviceBufferInner;
 use ndarray::{ArrayD, IxDyn};
@@ -51,6 +52,10 @@ pub enum Value {
     },
     /// Tensor data living on IREE device. Materializes to host lazily.
     DeviceBuffer(Arc<DeviceBufferInner>),
+    /// Row range written `start:end` in source, used to index array files.
+    Slice { start: i64, end: i64 },
+    /// Array in a `.npy` or `.bin` file, read on demand by row.
+    ArrayFile(Arc<ArrayFile>),
 }
 
 impl Value {
@@ -194,6 +199,8 @@ impl Value {
             }
             Value::List(items) => format!("list({})", items.len()),
             Value::Dict(map) => format!("dict({})", map.len()),
+            Value::Slice { start, end } => format!("{}:{}", start, end),
+            Value::ArrayFile(array) => array.short_desc(),
             _ => self.type_name().to_string(),
         }
     }
@@ -222,6 +229,8 @@ impl Value {
             Value::Function { .. } => "function",
             Value::BuiltinFn { .. } => "builtin",
             Value::DeviceBuffer(_) => "tensor",
+            Value::Slice { .. } => "slice",
+            Value::ArrayFile(_) => "array file",
         }
     }
 }
@@ -244,6 +253,8 @@ impl fmt::Debug for Value {
             Value::DeviceBuffer(db) => {
                 write!(f, "DeviceBuffer({:?}, {:?})", db.shape, db.dtype)
             }
+            Value::Slice { start, end } => write!(f, "Slice({}:{})", start, end),
+            Value::ArrayFile(array) => write!(f, "ArrayFile({:?}, {:?})", array.path(), array.shape()),
         }
     }
 }
@@ -474,6 +485,8 @@ fn format_value(value: &Value) -> String {
                 format!("<tensor {:?} [{}] on device>", db.dtype, dims.join("x"))
             }
         },
+        Value::Slice { start, end } => format!("{}:{}", start, end),
+        Value::ArrayFile(array) => format!("<{} {}>", array.short_desc(), array.path()),
     }
 }
 

@@ -160,6 +160,7 @@ operations! {
         SumToShape => ("sum_to_shape", []),
         SliceGrad => ("slice_grad", []),
         ScanVjp => ("__scan_vjp__", []),
+        SliceRange => ("__slice__", []),
     }
 }
 

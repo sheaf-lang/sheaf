@@ -3,6 +3,7 @@
 
 //! Sheaf interpreter, evaluates CompiledExpr directly to runtime Values.
 
+pub mod array_file;
 pub mod builtins;
 pub mod env;
 pub mod eval;
@@ -774,6 +775,7 @@ pub(crate) fn call_function(func: &Value, args: &[Value], env: &mut Env) -> Resu
             if let Some(ref mut p) = env.profiler { p.exit(); }
             result
         }
+        Value::ArrayFile(array) => array.index(args),
         _ => Err(runtime_error(format!("Expected a function, got {}", func.short_desc()))),
     }
 }
