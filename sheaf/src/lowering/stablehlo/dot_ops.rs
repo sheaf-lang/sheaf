@@ -25,6 +25,12 @@ impl StableHLOEmitter {
             return self.emit_binop("*", lhs, rhs, lhs_ty, rhs_ty);
         }
 
+        if lhs_rank >= 2 && rhs_rank == 2
+            && let Some(result) = self.emit_matmul_with_transposed_weight(lhs, rhs, lhs_ty)
+        {
+            return result;
+        }
+
         if lhs_rank == 1 && rhs_rank == 1 {
             let result_ty = dot_result_type(lhs_ty, vec![]);
             let reg = self.fresh_register();
@@ -438,6 +444,53 @@ impl StableHLOEmitter {
             let (treg, tty) = self.emit_transpose(&reg, &dot_result_ty, &perm);
             Ok((treg, tty))
         }
+    }
+}
+
+impl StableHLOEmitter {
+    /// Emits `x @ transpose(w)` as `transpose(w @ transpose(x))` when x has few rows.
+    ///
+    /// IREE on Metal is much faster when a row-major weight contracting its last
+    /// dimension comes first (lm_head forward with 64 rows: 76.8 ms vs 12.3 ms,
+    /// issue #18). From about 1024 rows, the usual order wins. A transpose of a
+    /// transpose is the original layout, for which this order is slower.
+    fn emit_matmul_with_transposed_weight(
+        &mut self,
+        lhs: &Register,
+        rhs: &Register,
+        lhs_ty: &StableHLOType,
+    ) -> Option<(Register, StableHLOType)> {
+        const MAX_ROWS: i64 = 256;
+        let (weight, weight_ty) = self.matrix_transposes.get(rhs)?.clone();
+        if self.matrix_transposes.contains_key(&weight) {
+            return None;
+        }
+        let lhs_shape = lhs_ty.shape().to_vec();
+        let k = *lhs_shape.last()?;
+        let rows: i64 = lhs_shape[..lhs_shape.len() - 1].iter().product();
+        let n = weight_ty.shape()[0];
+        if rows > MAX_ROWS || weight_ty.shape()[1] != k {
+            return None;
+        }
+        let (lhs_rows, lhs_rows_ty) = if lhs_shape.len() == 2 {
+            (*lhs, lhs_ty.clone())
+        } else {
+            self.emit_reshape(lhs, lhs_ty, &[rows, k])
+        };
+        let product_ty = dot_result_type(lhs_ty, vec![n, rows]);
+        let product = self.fresh_register();
+        self.body.push(format!(
+            "    {} = stablehlo.dot_general {}, {}, contracting_dims = [1] x [1] : ({}, {}) -> {}",
+            product.to_mlir(), weight.to_mlir(), lhs_rows.to_mlir(),
+            weight_ty.to_mlir(), lhs_rows_ty.to_mlir(), product_ty.to_mlir()
+        ));
+        let (result, result_ty) = self.emit_transpose(&product, &product_ty, &[1, 0]);
+        if lhs_shape.len() == 2 {
+            return Some((result, result_ty));
+        }
+        let mut shape = lhs_shape[..lhs_shape.len() - 1].to_vec();
+        shape.push(n);
+        Some(self.emit_reshape(&result, &result_ty, &shape))
     }
 }
 

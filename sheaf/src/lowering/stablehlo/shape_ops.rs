@@ -63,6 +63,9 @@ impl StableHLOEmitter {
             operand_ty.to_mlir(),
             result_ty.to_mlir()
         ));
+        if permutation == [1, 0] {
+            self.matrix_transposes.insert(reg, (*operand, operand_ty.clone()));
+        }
 
         (reg, result_ty)
     }

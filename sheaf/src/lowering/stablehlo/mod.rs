@@ -32,6 +32,8 @@ pub struct StableHLOEmitter {
     /// Constants used to resolve shape operands during code generation.
     known_scalars: HashMap<Register, f64>,
     known_tensors: HashMap<Register, Vec<f64>>,
+    /// Matrix transposes, mapped to their source, so matmul can pick its operand order.
+    matrix_transposes: HashMap<Register, (Register, StableHLOType)>,
 }
 
 impl StableHLOEmitter {
@@ -43,6 +45,7 @@ impl StableHLOEmitter {
             virtual_tuples: HashMap::new(),
             known_scalars: HashMap::new(),
             known_tensors: HashMap::new(),
+            matrix_transposes: HashMap::new(),
         }
     }
 
