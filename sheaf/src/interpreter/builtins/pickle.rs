@@ -1,7 +1,7 @@
 // Copyright (c) 2025 Damien Boureille
 // Licensed under the MIT License.
 
-//! Minimal Python pickle parser (protocol 2-5).
+//! Minimal Python pickle reader (protocol 2-5) and writer (protocol 3).
 //! Handles numpy/JAX arrays for ML weight loading.
 
 use crate::core::error::SheafError;
@@ -10,6 +10,128 @@ use crate::interpreter::value::{Dtype, Value};
 use ndarray::{ArrayD, IxDyn};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// Serializes a value as a protocol 3 pickle. Tensors are written the way
+/// NumPy pickles its arrays, so Python reads them back as `numpy.ndarray`.
+pub fn save_pickle(value: &Value) -> Result<Vec<u8>, SheafError> {
+    let mut out = vec![PROTO, 3];
+    write_value(value, &mut out)?;
+    out.push(STOP);
+    Ok(out)
+}
+
+fn write_value(value: &Value, out: &mut Vec<u8>) -> Result<(), SheafError> {
+    match value {
+        Value::Nil => out.push(NONE),
+        Value::Bool(b) => out.push(if *b { NEWTRUE } else { NEWFALSE }),
+        Value::Int(n) => write_int(*n, out),
+        Value::Float(f) => {
+            out.push(BINFLOAT);
+            out.extend_from_slice(&(*f as f64).to_be_bytes());
+        }
+        // Python has no keywords, so they become plain strings.
+        Value::String(s) | Value::Keyword(s) => write_str(s, out),
+        Value::List(items) => {
+            out.push(EMPTY_LIST);
+            if !items.is_empty() {
+                out.push(MARK);
+                for item in items {
+                    write_value(item, out)?;
+                }
+                out.push(APPENDS);
+            }
+        }
+        Value::Tuple(items) => {
+            out.push(MARK);
+            for item in items {
+                write_value(item, out)?;
+            }
+            out.push(TUPLE);
+        }
+        Value::Dict(map) => {
+            out.push(EMPTY_DICT);
+            if !map.is_empty() {
+                out.push(MARK);
+                for (key, item) in map {
+                    write_str(key, out);
+                    write_value(item, out)?;
+                }
+                out.push(SETITEMS);
+            }
+        }
+        Value::Tensor { data, dtype } => write_array(data, *dtype, out)?,
+        Value::DeviceBuffer(_) => write_value(&value.ensure_host()?, out)?,
+        Value::Function { .. } | Value::BuiltinFn { .. } | Value::Slice { .. } | Value::ArrayFile(_) => {
+            return Err(runtime_error(format!("pickle: cannot serialize {}", value.type_name())));
+        }
+    }
+    Ok(())
+}
+
+fn write_int(n: i64, out: &mut Vec<u8>) {
+    match i32::try_from(n) {
+        Ok(n) => {
+            out.push(BININT);
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        Err(_) => {
+            out.extend_from_slice(&[LONG1, 8]);
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+    }
+}
+
+fn write_str(s: &str, out: &mut Vec<u8>) {
+    out.push(BINUNICODE);
+    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn write_global(module: &str, name: &str, out: &mut Vec<u8>) {
+    out.push(GLOBAL);
+    out.extend_from_slice(format!("{module}\n{name}\n").as_bytes());
+}
+
+/// Writes `_reconstruct(ndarray, (0,), b'b')` followed by a BUILD with the
+/// array state `(1, shape, dtype, False, data)`, as `ndarray.__reduce__` does.
+fn write_array(data: &ArrayD<f32>, dtype: Dtype, out: &mut Vec<u8>) -> Result<(), SheafError> {
+    // NumPy has no bf16, so bf16 tensors are widened to f32.
+    let (byte_order, code, bytes): (&str, &str, Vec<u8>) = match dtype {
+        Dtype::F16 => ("<", "f2", data.iter()
+            .flat_map(|x| crate::core::dtype::f32_to_f16_bits(*x).to_le_bytes()).collect()),
+        Dtype::F32 | Dtype::BF16 | Dtype::F64 => ("<", "f4", data.iter()
+            .flat_map(|x| x.to_le_bytes()).collect()),
+        Dtype::I32 | Dtype::I64 => ("<", "i4", data.iter()
+            .flat_map(|x| (*x as i32).to_le_bytes()).collect()),
+        Dtype::Bool => ("|", "b1", data.iter().map(|x| (*x != 0.0) as u8).collect()),
+    };
+    let length = u32::try_from(bytes.len())
+        .map_err(|_| runtime_error("pickle: tensors over 4 GiB are not supported"))?;
+
+    write_global("numpy.core.multiarray", "_reconstruct", out);
+    write_global("numpy", "ndarray", out);
+    out.extend_from_slice(&[BININT1, 0, TUPLE1, SHORT_BINBYTES, 1, b'b', TUPLE3, REDUCE]);
+
+    out.extend_from_slice(&[MARK, BININT1, 1, MARK]);
+    for dim in data.shape() {
+        write_int(*dim as i64, out);
+    }
+    out.push(TUPLE);
+    write_global("numpy", "dtype", out);
+    write_str(code, out);
+    out.extend_from_slice(&[NEWFALSE, NEWTRUE, TUPLE3, REDUCE]);
+    out.extend_from_slice(&[MARK, BININT1, 3]);
+    write_str(byte_order, out);
+    out.extend_from_slice(&[NONE, NONE, NONE]);
+    write_int(-1, out);
+    write_int(-1, out);
+    write_int(0, out);
+    out.extend_from_slice(&[TUPLE, BUILD, NEWFALSE, BINBYTES]);
+    out.extend_from_slice(&length.to_le_bytes());
+    out.extend_from_slice(&bytes);
+    out.extend_from_slice(&[TUPLE, BUILD]);
+    Ok(())
+}
 
 pub fn load_pickle_bytes(data: &[u8]) -> Result<Value, SheafError> {
     let mut vm = PickleVM::new(data);
@@ -41,6 +163,7 @@ enum NpDtype {
     I32,
     I64,
     U8,
+    Bool,
     F16,
     BF16,
 }
@@ -52,7 +175,7 @@ impl NpDtype {
             NpDtype::F64 | NpDtype::I64 => 8,
             NpDtype::F32 | NpDtype::I32 => 4,
             NpDtype::F16 | NpDtype::BF16 => 2,
-            NpDtype::U8 => 1,
+            NpDtype::U8 | NpDtype::Bool => 1,
         }
     }
 
@@ -64,6 +187,7 @@ impl NpDtype {
             "i4" | "int32" => Some(NpDtype::I32),
             "i8" | "int64" => Some(NpDtype::I64),
             "u1" | "uint8" => Some(NpDtype::U8),
+            "b1" | "bool" => Some(NpDtype::Bool),
             "f2" | "float16" => Some(NpDtype::F16),
             "V2" => Some(NpDtype::BF16), // bfloat16 often stored as void2
             _ => None,
@@ -674,6 +798,9 @@ fn numpy_bytes_to_f32(data: &[u8], dtype: NpDtype) -> Vec<f32> {
         NpDtype::U8 => {
             data.iter().map(|&b| b as f32).collect()
         }
+        NpDtype::Bool => {
+            data.iter().map(|&b| if b != 0 { 1.0 } else { 0.0 }).collect()
+        }
         NpDtype::F16 => {
             data.as_chunks::<2>().0.iter()
                 .map(|c| {
@@ -766,6 +893,7 @@ fn pickle_to_value(pv: PV) -> Result<Value, SheafError> {
             }
             let sheaf_dtype = match dtype {
                 NpDtype::I32 | NpDtype::I64 => Dtype::I32,
+                NpDtype::Bool => Dtype::Bool,
                 _ => Dtype::F32,
             };
             let arr = ArrayD::from_shape_vec(IxDyn(&shape), values)

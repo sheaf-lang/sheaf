@@ -304,6 +304,60 @@ fn test_io_array_files() {
 }
 
 #[test]
+fn test_io_formats() {
+    use sheaf_compiler::interpreter::value::Value;
+
+    let dir = std::env::temp_dir().join(format!("sheaf_io_formats_{}", std::process::id()));
+    struct Guard<'a>(&'a std::path::Path);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0);
+        }
+    }
+    let _cleanup = Guard(&dir);
+    let file = |name: &str| dir.join(name).display().to_string();
+
+    let src = format!(
+        r#"
+        (let [w {{:w (reshape (arange 6) '[2 3]) :m (> [1 2] 1.5) :n 3 :big 10000000000 :s "hi" :t nil}}
+              _ (io "save" "{pkl}" w)
+              _ (io "save" "{dat}" {{:w (get w :w)}} :safetensors)
+              _ (io "save" "{txt}" "a\nb")]
+          [(io "load" "{pkl}") (get (io "load" "{dat}" :safetensors) :w) (io "load" "{txt}")])
+        "#,
+        pkl = file("w.pkl"),
+        dat = file("w.dat"),
+        txt = file("n.txt"),
+    );
+    let val = eval_exprs(&src).expect("io formats eval failed");
+    let Value::List(items) = val else { panic!("expected a list, got {}", val.type_name()) };
+    let Value::Dict(pickled) = &items[0] else { panic!("expected a dict from pickle") };
+    let field = |key: &str| pickled[key].to_string();
+    assert_eq!(field("w"), "[[0 1 2]\n [3 4 5]]");
+    assert_eq!(field("m"), "[false true]");
+    assert_eq!(field("n"), "3");
+    assert_eq!(field("big"), "10000000000");
+    assert_eq!(field("s"), "hi");
+    assert_eq!(field("t"), "nil");
+    assert_eq!(items[1].to_string(), "[[0 1 2]\n [3 4 5]]");
+    assert_eq!(items[2].to_string(), "a\nb");
+    assert_eq!(std::fs::read(file("w.pkl")).unwrap()[..2], [0x80, 3]);
+
+    let entropy = eval_exprs(r#"[(io "entropy") (io "entropy" 1)]"#).expect("entropy").to_string();
+    assert!(entropy.starts_with('['), "{entropy}");
+    for (src, message) in [
+        (r#"(io "entropy" 9)"#.to_string(), "between 1 and 8"),
+        (format!(r#"(io "load" "{}" :pickle)"#, file("w.dat")), "not a pickle file"),
+        (format!(r#"(io "load" "{}")"#, file("w.dat")), "unsupported format"),
+        (format!(r#"(io "load" "{}" :f32)"#, file("w.pkl")), "only applies"),
+        (format!(r#"(io "save" "{}" 42)"#, file("x.txt")), "text files hold strings"),
+    ] {
+        let error = eval_exprs(&src).expect_err(&src).to_string();
+        assert!(error.contains(message), "{src}: unexpected error {error}");
+    }
+}
+
+#[test]
 fn dot_operations_preserve_tensor_dtypes() {
     use sheaf_compiler::core::dtype::ElementType;
     use sheaf_compiler::interpreter::value::Value;

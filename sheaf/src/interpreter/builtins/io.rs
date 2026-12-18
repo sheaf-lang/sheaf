@@ -182,15 +182,27 @@ fn builtin_io(args: &[Value], _kw: &BTreeMap<String, Value>) -> R {
     };
     match verb {
         "entropy" => {
-            if args.len() != 1 {
-                return Err(arity_error("io entropy", 1, args.len()));
+            if args.len() > 2 {
+                return Err(runtime_error(format!(
+                    "io entropy: expected at most 2 arguments, got {}", args.len()
+                )));
+            }
+            let count = match args.get(1) {
+                Some(count) => scalar_integer(count, "io entropy: byte count")?,
+                None => 4,
+            };
+            if !(1..=8).contains(&count) {
+                return Err(runtime_error(format!(
+                    "io entropy: byte count must be between 1 and 8, got {}", count
+                )));
             }
             let mut bytes = [0u8; 8];
-            getrandom::getrandom(&mut bytes).map_err(|e| {
+            getrandom::getrandom(&mut bytes[..count as usize]).map_err(|e| {
                 runtime_error(format!("io: entropy: {}", e))
             })?;
-            let seed = u64::from_le_bytes(bytes) as i64;
-            Ok(Value::Int(seed))
+            // Sign-extend, so that 4 bytes give an int32.
+            let shift = 64 - 8 * count as u32;
+            Ok(Value::Int(((u64::from_le_bytes(bytes) << shift) as i64) >> shift))
         }
         "read" => {
             if args.len() != 2 {
@@ -223,29 +235,29 @@ fn builtin_io(args: &[Value], _kw: &BTreeMap<String, Value>) -> R {
                 _ => return Err(runtime_error("io save: expected path string")),
             };
             let value = &args[2];
-            let storage = storage_argument(args.get(3), "io save")?;
-            if storage.is_some() && has_structured_extension(path) {
-                return Err(runtime_error(format!(
-                    "io save '{}': a dtype only applies to .npy and raw binary files", path
-                )));
-            }
+            let (format, storage) = resolve_format(path, hint_argument(args.get(3), "io save")?, "io save")?;
             if let Some(parent) = std::path::Path::new(path).parent()
                 && !parent.exists()
             {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| runtime_error(format!("io save: mkdir '{}': {}", parent.display(), e)))?;
             }
-            // safetensors, npy and raw binary have their own formats; everything else uses JSON.
-            let data = if path.ends_with(".npy") {
-                array_file::encode_npy(value, storage, path)?
-            } else if path.ends_with(".bin") || storage.is_some() {
-                array_file::encode_raw(value, storage, path)?
-            } else if path.ends_with(".safetensors") {
-                super::safetensors::save_safetensors(value)?
-            } else {
-                let json = value_to_json(value)?;
-                serde_json::to_vec(&json)
-                    .map_err(|e| runtime_error(format!("io save: serialize: {}", e)))?
+            let data = match format {
+                Some(Format::Npy) => array_file::encode_npy(value, storage, path)?,
+                Some(Format::Raw) => array_file::encode_raw(value, storage, path)?,
+                Some(Format::Safetensors) => super::safetensors::save_safetensors(value)?,
+                Some(Format::Pickle) => super::pickle::save_pickle(value)?,
+                Some(Format::Text) => match value {
+                    Value::String(s) => s.clone().into_bytes(),
+                    other => return Err(runtime_error(format!(
+                        "io save '{}': text files hold strings, got {}", path, other.type_name()
+                    ))),
+                },
+                Some(Format::Json) | None => {
+                    let json = value_to_json(value)?;
+                    serde_json::to_vec(&json)
+                        .map_err(|e| runtime_error(format!("io save: serialize: {}", e)))?
+                }
             };
             std::fs::write(path, data)
                 .map_err(|e| runtime_error(format!("io save '{}': {}", path, e)))?;
@@ -259,46 +271,47 @@ fn builtin_io(args: &[Value], _kw: &BTreeMap<String, Value>) -> R {
                 Some(Value::String(s)) => s,
                 _ => return Err(runtime_error("io load: expected path string")),
             };
-            let storage = storage_argument(args.get(2), "io load")?;
-            if path.ends_with(".npy") {
-                if storage.is_some() {
-                    return Err(runtime_error(format!(
-                        "io load '{}': the dtype of a .npy file comes from its header", path
-                    )));
+            let (format, storage) = resolve_format(path, hint_argument(args.get(2), "io load")?, "io load")?;
+            match format {
+                Some(Format::Npy) => {
+                    if storage.is_some() {
+                        return Err(runtime_error(format!(
+                            "io load '{}': the dtype of a .npy file comes from its header", path
+                        )));
+                    }
+                    return Ok(Value::ArrayFile(Arc::new(ArrayFile::open_npy(path)?)));
                 }
-                return Ok(Value::ArrayFile(Arc::new(ArrayFile::open_npy(path)?)));
-            }
-            if let Some(storage) = storage {
-                if has_structured_extension(path) {
-                    return Err(runtime_error(format!(
-                        "io load '{}': a dtype only applies to .npy and raw binary files", path
-                    )));
+                Some(Format::Raw) => {
+                    let storage = storage.ok_or_else(|| runtime_error(format!(
+                        "io load '{}': raw binary files need a dtype, as in (io \"load\" \"{}\" :f32)", path, path
+                    )))?;
+                    return Ok(Value::ArrayFile(Arc::new(ArrayFile::open_raw(path, storage)?)));
                 }
-                return Ok(Value::ArrayFile(Arc::new(ArrayFile::open_raw(path, storage)?)));
-            }
-            if path.ends_with(".bin") {
-                return Err(runtime_error(format!(
-                    "io load '{}': raw binary files need a dtype, as in (io \"load\" \"{}\" :f32)", path, path
-                )));
+                Some(Format::Text) => {
+                    return std::fs::read_to_string(path)
+                        .map(Value::String)
+                        .map_err(|e| runtime_error(format!("io load '{}': {}", path, e)));
+                }
+                _ => {}
             }
             let data = std::fs::read(path)
                 .map_err(|e| runtime_error(format!("io load '{}': {}", path, e)))?;
-            // Detect format by extension first, then by magic bytes
-            if path.ends_with(".safetensors") {
-                return super::safetensors::load_safetensors(&data);
-            }
-            if data.first() == Some(&0x80) {
-                return super::pickle::load_pickle_bytes(&data);
-            }
-            let json: serde_json::Value = serde_json::from_slice(&data).map_err(|e| {
-                if path.ends_with(".json") {
-                    runtime_error(format!("io load: parse '{}': {}", path, e))
-                } else {
-                    runtime_error(format!(
-                        "io load '{}': unsupported format (expected .safetensors, .npy, .json, pickle, or a raw binary file with a dtype)",
-                        path
-                    ))
+            match format {
+                Some(Format::Safetensors) => return super::safetensors::load_safetensors(&data),
+                // Before pickle output existed, save wrote .pkl files as JSON
+                // (examples/clevr/params.pkl is one), so those fall through to JSON.
+                Some(Format::Pickle) | None if data.first() == Some(&0x80) => {
+                    return super::pickle::load_pickle_bytes(&data);
                 }
+                _ => {}
+            }
+            let json: serde_json::Value = serde_json::from_slice(&data).map_err(|e| match format {
+                Some(Format::Json) => runtime_error(format!("io load: parse '{}': {}", path, e)),
+                Some(Format::Pickle) => runtime_error(format!("io load '{}': not a pickle file", path)),
+                _ => runtime_error(format!(
+                    "io load '{}': unsupported format (expected .safetensors, .npy, .json, .txt, pickle, or a raw binary file with a dtype)",
+                    path
+                )),
             })?;
             json_to_value(&json)
         }
@@ -306,22 +319,88 @@ fn builtin_io(args: &[Value], _kw: &BTreeMap<String, Value>) -> R {
     }
 }
 
-/// Storage dtype given as an optional keyword argument, as in `:u8`.
-fn storage_argument(arg: Option<&Value>, context: &str) -> Result<Option<StorageType>, SheafError> {
+/// File format of a load or save.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Safetensors,
+    Npy,
+    Raw,
+    Pickle,
+    Json,
+    Text,
+}
+
+impl Format {
+    fn from_keyword(name: &str) -> Option<Self> {
+        match name {
+            "safetensors" => Some(Self::Safetensors),
+            "npy" => Some(Self::Npy),
+            "pickle" | "pkl" => Some(Self::Pickle),
+            "json" => Some(Self::Json),
+            "txt" | "text" => Some(Self::Text),
+            _ => None,
+        }
+    }
+
+    fn from_extension(path: &str) -> Option<Self> {
+        let extension = std::path::Path::new(path).extension()?.to_str()?;
+        match extension {
+            "safetensors" => Some(Self::Safetensors),
+            "npy" => Some(Self::Npy),
+            "bin" => Some(Self::Raw),
+            "pkl" | "pickle" => Some(Self::Pickle),
+            "json" => Some(Self::Json),
+            "txt" => Some(Self::Text),
+            _ => None,
+        }
+    }
+}
+
+/// Last argument of load and save: a format hint such as `:safetensors`,
+/// or the dtype of a .npy or raw binary file such as `:u8`.
+enum Hint {
+    None,
+    Format(Format),
+    Dtype(StorageType),
+}
+
+fn hint_argument(arg: Option<&Value>, context: &str) -> Result<Hint, SheafError> {
     match arg {
-        None => Ok(None),
-        Some(Value::Keyword(name)) => StorageType::from_keyword(name)
-            .map(Some)
-            .ok_or_else(|| runtime_error(format!("{}: unknown dtype :{}", context, name))),
+        None => Ok(Hint::None),
+        Some(Value::Keyword(name)) => {
+            if let Some(format) = Format::from_keyword(name) {
+                return Ok(Hint::Format(format));
+            }
+            StorageType::from_keyword(name)
+                .map(Hint::Dtype)
+                .ok_or_else(|| runtime_error(format!("{}: unknown format or dtype :{}", context, name)))
+        }
         Some(other) => Err(runtime_error(format!(
-            "{}: the dtype argument must be a keyword such as :f32, got {}", context, other.short_desc()
+            "{}: the format argument must be a keyword such as :safetensors or :f32, got {}",
+            context, other.short_desc()
         ))),
     }
 }
 
-/// Files whose format already defines the dtype of their contents.
-fn has_structured_extension(path: &str) -> bool {
-    [".safetensors", ".json", ".pkl", ".pickle"].iter().any(|ext| path.ends_with(ext))
+/// Resolves the format of a file from the hint, or else from its extension.
+/// A dtype applies to .npy files and raw binary files, the default when a
+/// dtype is given.
+fn resolve_format(
+    path: &str,
+    hint: Hint,
+    context: &str,
+) -> Result<(Option<Format>, Option<StorageType>), SheafError> {
+    match hint {
+        Hint::None => Ok((Format::from_extension(path), None)),
+        Hint::Format(format) => Ok((Some(format), None)),
+        Hint::Dtype(storage) => match Format::from_extension(path) {
+            Some(Format::Npy) => Ok((Some(Format::Npy), Some(storage))),
+            None | Some(Format::Raw) => Ok((Some(Format::Raw), Some(storage))),
+            Some(_) => Err(runtime_error(format!(
+                "{} '{}': a dtype only applies to .npy and raw binary files", context, path
+            ))),
+        },
+    }
 }
 
 fn builtin_slice_range(args: &[Value], _kw: &BTreeMap<String, Value>) -> R {

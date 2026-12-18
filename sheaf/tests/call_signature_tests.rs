@@ -738,7 +738,7 @@ fn invalid_allocation_arguments() {
 #[test]
 fn invalid_io_string_and_time_arguments() {
     let cases = [
-        ("entropy-extra", "(io \"entropy\" 1)", "argument"),
+        ("entropy-extra", "(io \"entropy\" 4 1)", "argument"),
         ("read-missing-path", "(io \"read\")", "argument"),
         ("read-extra", "(io \"read\" \"absent-signature-fixture.txt\" 1)", "argument"),
         ("exists-extra", "(io \"exists\" \"absent-signature-fixture.txt\" 1)", "argument"),
