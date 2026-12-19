@@ -279,13 +279,23 @@ fn builtin_io(args: &[Value], _kw: &BTreeMap<String, Value>) -> R {
                             "io load '{}': the dtype of a .npy file comes from its header", path
                         )));
                     }
-                    return Ok(Value::ArrayFile(Arc::new(ArrayFile::open_npy(path)?)));
+                    let array = if array_file::is_glob(path) {
+                        ArrayFile::open_sharded(path, None)?
+                    } else {
+                        ArrayFile::open_npy(path)?
+                    };
+                    return Ok(Value::ArrayFile(Arc::new(array)));
                 }
                 Some(Format::Raw) => {
                     let storage = storage.ok_or_else(|| runtime_error(format!(
                         "io load '{}': raw binary files need a dtype, as in (io \"load\" \"{}\" :f32)", path, path
                     )))?;
-                    return Ok(Value::ArrayFile(Arc::new(ArrayFile::open_raw(path, storage)?)));
+                    let array = if array_file::is_glob(path) {
+                        ArrayFile::open_sharded(path, Some(storage))?
+                    } else {
+                        ArrayFile::open_raw(path, storage)?
+                    };
+                    return Ok(Value::ArrayFile(Arc::new(array)));
                 }
                 Some(Format::Text) => {
                     return std::fs::read_to_string(path)
@@ -293,6 +303,11 @@ fn builtin_io(args: &[Value], _kw: &BTreeMap<String, Value>) -> R {
                         .map_err(|e| runtime_error(format!("io load '{}': {}", path, e)));
                 }
                 _ => {}
+            }
+            if array_file::is_glob(path) && !std::path::Path::new(path).exists() {
+                return Err(runtime_error(format!(
+                    "io load '{}': glob patterns only apply to .npy and raw binary files", path
+                )));
             }
             let data = std::fs::read(path)
                 .map_err(|e| runtime_error(format!("io load '{}': {}", path, e)))?;

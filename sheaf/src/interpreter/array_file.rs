@@ -227,19 +227,18 @@ impl StorageType {
     }
 }
 
-/// An open `.npy` or `.bin` file, indexed by rows along axis 0.
-pub struct ArrayFile {
+/// One file of an array, holding a contiguous range of its rows.
+struct Shard {
     path: String,
     file: File,
-    storage: StorageType,
     big_endian: bool,
-    shape: Vec<usize>,
+    rows: usize,
     data_offset: u64,
 }
 
-impl ArrayFile {
-    /// Opens a `.npy` file. Its dtype and shape come from the header.
-    pub fn open_npy(path: &str) -> Result<Self, SheafError> {
+impl Shard {
+    /// Opens a `.npy` file and returns it with its dtype and shape.
+    fn open_npy(path: &str) -> Result<(Self, StorageType, Vec<usize>), SheafError> {
         let file = open(path)?;
         let error = |message: String| runtime_error(format!("io load '{path}': {message}"));
         let mut preamble = [0u8; 12];
@@ -260,20 +259,21 @@ impl ArrayFile {
             .map_err(|e| error(format!("truncated header: {e}")))?;
         let header = String::from_utf8(header).map_err(|_| error("header is not valid text".into()))?;
         let (storage, big_endian, shape) = parse_npy_header(&header).map_err(error)?;
-        let array = Self {
-            path: path.to_string(),
-            file,
-            storage,
-            big_endian,
-            shape,
-            data_offset: (header_start + header_len) as u64,
-        };
-        array.check_length()?;
-        Ok(array)
+
+        let data_offset = (header_start + header_len) as u64;
+        let expected = data_offset + (shape.iter().product::<usize>() * storage.size()) as u64;
+        let length = file.metadata().map_err(|e| error(e.to_string()))?.len();
+        if length < expected {
+            return Err(error(format!(
+                "file is truncated ({length} bytes, shape {shape:?} of {} needs {expected})", storage.name(),
+            )));
+        }
+        let rows = shape.first().copied().unwrap_or(0);
+        Ok((Self { path: path.to_string(), file, big_endian, rows, data_offset }, storage, shape))
     }
 
-    /// Opens a raw little-endian file as a 1-D array of `storage` elements.
-    pub fn open_raw(path: &str, storage: StorageType) -> Result<Self, SheafError> {
+    /// Opens a raw little-endian file of `storage` elements.
+    fn open_raw(path: &str, storage: StorageType) -> Result<Self, SheafError> {
         let file = open(path)?;
         let length = file.metadata()
             .map_err(|e| runtime_error(format!("io load '{path}': {e}")))?
@@ -285,28 +285,81 @@ impl ArrayFile {
                 storage.name(),
             )));
         }
-        Ok(Self {
-            path: path.to_string(),
-            file,
-            storage,
-            big_endian: false,
-            shape: vec![(length / size) as usize],
-            data_offset: 0,
-        })
+        let rows = (length / size) as usize;
+        Ok(Self { path: path.to_string(), file, big_endian: false, rows, data_offset: 0 })
+    }
+}
+
+/// An array stored in one `.npy` or `.bin` file, or split by rows across
+/// several (shards), indexed by rows along axis 0.
+pub struct ArrayFile {
+    /// File path, or the glob pattern the shards came from.
+    path: String,
+    storage: StorageType,
+    shape: Vec<usize>,
+    shards: Vec<Shard>,
+    /// First row of each shard.
+    starts: Vec<usize>,
+    sharded: bool,
+}
+
+impl ArrayFile {
+    /// Opens a `.npy` file. Its dtype and shape come from the header.
+    pub fn open_npy(path: &str) -> Result<Self, SheafError> {
+        let (shard, storage, shape) = Shard::open_npy(path)?;
+        Ok(Self { path: path.to_string(), storage, shape, shards: vec![shard], starts: vec![0], sharded: false })
     }
 
-    fn check_length(&self) -> Result<(), SheafError> {
-        let expected = self.data_offset + (self.shape.iter().product::<usize>() * self.storage.size()) as u64;
-        let length = self.file.metadata()
-            .map_err(|e| runtime_error(format!("io load '{}': {e}", self.path)))?
-            .len();
-        if length < expected {
-            return Err(runtime_error(format!(
-                "io load '{}': file is truncated ({length} bytes, shape {:?} of {} needs {expected})",
-                self.path, self.shape, self.storage.name(),
-            )));
+    /// Opens a raw little-endian file as a 1-D array of `storage` elements.
+    pub fn open_raw(path: &str, storage: StorageType) -> Result<Self, SheafError> {
+        let shard = Shard::open_raw(path, storage)?;
+        let shape = vec![shard.rows];
+        Ok(Self { path: path.to_string(), storage, shape, shards: vec![shard], starts: vec![0], sharded: false })
+    }
+
+    /// Opens the files matching `pattern`, in lexicographic order, as one
+    /// array. `.npy` shards must share their dtype and their shape past
+    /// axis 0. Without `storage`, the shards are read as `.npy` files.
+    pub fn open_sharded(pattern: &str, storage: Option<StorageType>) -> Result<Self, SheafError> {
+        let paths = expand_glob(pattern)?;
+        let mut shards = Vec::with_capacity(paths.len());
+        let mut layout: Option<(StorageType, Vec<usize>, String)> = None;
+        for path in &paths {
+            let shard = match storage {
+                Some(storage) => {
+                    layout.get_or_insert_with(|| (storage, Vec::new(), path.clone()));
+                    Shard::open_raw(path, storage)?
+                }
+                None => {
+                    let (shard, storage, shape) = Shard::open_npy(path)?;
+                    if shape.is_empty() {
+                        return Err(runtime_error(format!(
+                            "io load '{path}': a 0-d array cannot be a shard",
+                        )));
+                    }
+                    let (first_storage, first_rows, first_path) =
+                        layout.get_or_insert_with(|| (storage, shape[1..].to_vec(), path.clone()));
+                    if storage != *first_storage || shape[1..] != first_rows[..] {
+                        return Err(runtime_error(format!(
+                            "io load '{pattern}': shard '{path}' holds {}{:?} rows, but '{first_path}' holds {}{:?}",
+                            storage.name(), &shape[1..], first_storage.name(), first_rows,
+                        )));
+                    }
+                    shard
+                }
+            };
+            shards.push(shard);
         }
-        Ok(())
+        let (storage, row_shape, _) = layout.expect("expand_glob returns at least one path");
+        let mut starts = Vec::with_capacity(shards.len());
+        let mut rows = 0;
+        for shard in &shards {
+            starts.push(rows);
+            rows += shard.rows;
+        }
+        let mut shape = vec![rows];
+        shape.extend(row_shape);
+        Ok(Self { path: pattern.to_string(), storage, shape, shards, starts, sharded: true })
     }
 
     pub fn shape(&self) -> &[usize] {
@@ -327,17 +380,30 @@ impl ArrayFile {
             .ok_or_else(|| runtime_error(format!("'{}' holds a 0-d array, which has no rows", self.path)))
     }
 
-    /// Reads rows `start..end` as a tensor of shape `[end - start, ...]`.
+    /// Reads rows `start..end` as a tensor of shape `[end - start, ...]`,
+    /// across as many shards as the range spans.
     fn read_rows(&self, start: usize, end: usize) -> Result<ArrayD<f32>, SheafError> {
         let row_elements: usize = self.shape[1..].iter().product();
         let row_bytes = row_elements * self.storage.size();
-        let mut raw = vec![0u8; (end - start) * row_bytes];
-        let offset = self.data_offset + (start * row_bytes) as u64;
-        self.file.read_exact_at(&mut raw, offset)
-            .map_err(|e| runtime_error(format!("'{}': read rows {start}:{end}: {e}", self.path)))?;
-        let mut values = Vec::new();
-        self.storage.decode(&raw, self.big_endian, &mut values)
-            .map_err(|message| runtime_error(format!("'{}': {message}", self.path)))?;
+        let mut values = Vec::with_capacity((end - start) * row_elements);
+        let mut raw = Vec::new();
+        // Last shard starting at or before `start`, which skips empty shards.
+        let mut index = self.starts.partition_point(|&first| first <= start) - 1;
+        let mut row = start;
+        while row < end {
+            let shard = &self.shards[index];
+            let local = row - self.starts[index];
+            let count = (shard.rows - local).min(end - row);
+            raw.resize(count * row_bytes, 0);
+            let offset = shard.data_offset + (local * row_bytes) as u64;
+            shard.file.read_exact_at(&mut raw, offset).map_err(|e| runtime_error(format!(
+                "'{}': read rows {local}:{}: {e}", shard.path, local + count,
+            )))?;
+            self.storage.decode(&raw, shard.big_endian, &mut values)
+                .map_err(|message| runtime_error(format!("'{}': {message}", shard.path)))?;
+            row += count;
+            index += 1;
+        }
         let mut shape = self.shape.clone();
         shape[0] = end - start;
         ArrayD::from_shape_vec(IxDyn(&shape), values)
@@ -377,8 +443,80 @@ impl ArrayFile {
 
     pub fn short_desc(&self) -> String {
         let dims: Vec<String> = self.shape.iter().map(|d| d.to_string()).collect();
-        format!("NpyHandle {}[{}]", self.storage.name(), dims.join("x"))
+        let dims = dims.join("x");
+        let storage = self.storage.name();
+        if self.sharded {
+            format!("ShardedHandle {storage}[{dims}] ({} shards)", self.shards.len())
+        } else {
+            format!("NpyHandle {storage}[{dims}]")
+        }
     }
+}
+
+/// Whether a path is a glob pattern, with `*` or `?` wildcards.
+pub fn is_glob(path: &str) -> bool {
+    path.contains(['*', '?'])
+}
+
+/// Lists the files matching `pattern`, sorted by name. Wildcards are only
+/// supported in the file name, and like in a shell, they do not match a
+/// leading dot.
+fn expand_glob(pattern: &str) -> Result<Vec<String>, SheafError> {
+    let error = |message: String| runtime_error(format!("io load '{pattern}': {message}"));
+    let path = std::path::Path::new(pattern);
+    let name = path.file_name().and_then(|name| name.to_str())
+        .ok_or_else(|| error("the pattern has no file name".into()))?;
+    let directory = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    if directory.is_some_and(|dir| is_glob(&dir.to_string_lossy())) {
+        return Err(error("wildcards are only supported in file names".into()));
+    }
+    let entries = std::fs::read_dir(directory.unwrap_or(std::path::Path::new(".")))
+        .map_err(|e| error(e.to_string()))?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| error(e.to_string()))?;
+        let Ok(file_name) = entry.file_name().into_string() else { continue };
+        let hidden = file_name.starts_with('.') && !name.starts_with('.');
+        if !hidden && wildcard_match(name, &file_name) && entry.path().is_file() {
+            names.push(file_name);
+        }
+    }
+    if names.is_empty() {
+        return Err(error("no file matches".into()));
+    }
+    names.sort();
+    Ok(names.into_iter()
+        .map(|file_name| match directory {
+            Some(dir) => dir.join(file_name).to_string_lossy().into_owned(),
+            None => file_name,
+        })
+        .collect())
+}
+
+/// Matches `text` against a pattern where `*` matches any run of characters
+/// and `?` matches one character.
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut p, mut t) = (0, 0);
+    // Position of the last `*` and of the text it was matched against.
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some((p, t));
+            p += 1;
+        } else if let Some((star_p, star_t)) = star {
+            p = star_p + 1;
+            t = star_t + 1;
+            star = Some((star_p, star_t + 1));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '*')
 }
 
 fn open(path: &str) -> Result<File, SheafError> {
@@ -528,6 +666,18 @@ mod tests {
         let raw = (1i64 << 40).to_le_bytes();
         assert!(StorageType::I64.decode(&raw, false, &mut values).is_err());
         assert!(StorageType::U32.decode(&u32::MAX.to_le_bytes(), false, &mut values).is_err());
+    }
+
+    #[test]
+    fn matches_wildcards() {
+        assert!(wildcard_match("shard-*.bin", "shard-001.bin"));
+        assert!(wildcard_match("shard-*.bin", "shard-.bin"));
+        assert!(wildcard_match("shard-00?.bin", "shard-007.bin"));
+        assert!(wildcard_match("*a*b*", "xxaxxbxx"));
+        assert!(wildcard_match("*", ""));
+        assert!(!wildcard_match("shard-*.bin", "shard-001.npy"));
+        assert!(!wildcard_match("shard-00?.bin", "shard-0007.bin"));
+        assert!(!wildcard_match("*a*b", "xxaxxbxa"));
     }
 
     #[test]

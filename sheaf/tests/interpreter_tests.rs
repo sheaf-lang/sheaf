@@ -304,6 +304,60 @@ fn test_io_array_files() {
 }
 
 #[test]
+fn test_io_sharded_arrays() {
+    use sheaf_compiler::interpreter::value::Value;
+
+    let dir = std::env::temp_dir().join(format!("sheaf_io_shards_{}", std::process::id()));
+    struct Guard<'a>(&'a std::path::Path);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0);
+        }
+    }
+    let _cleanup = Guard(&dir);
+    let file = |name: &str| dir.join(name).display().to_string();
+
+    // Four .npy shards of 4, 0, 5 and 1 rows, and three .bin shards.
+    let src = format!(
+        r#"
+        (let [x (reshape (arange 30) '[10 3])
+              _ (io "save" "{n0}" (slice x 0 4))
+              _ (io "save" "{n1}" (slice x 4 4))
+              _ (io "save" "{n2}" (slice x 4 9))
+              _ (io "save" "{n3}" (slice x 9 10))
+              _ (io "save" "{b1}" (arange 30) :u16)
+              _ (io "save" "{b2}" (+ 30 (arange 70)) :u16)
+              d (io "load" "{npy}")
+              t (io "load" "{bin}" :u16)]
+          [(len d) (d 3:5) (d 9) (len t) (t 28:32)])
+        "#,
+        n0 = file("x-000.npy"),
+        n1 = file("x-001.npy"),
+        n2 = file("x-002.npy"),
+        n3 = file("x-003.npy"),
+        b1 = file("t-1.bin"),
+        b2 = file("t-2.bin"),
+        npy = file("x-*.npy"),
+        bin = file("t-?.bin"),
+    );
+    let val = eval_exprs(&src).expect("sharded eval failed");
+    let Value::List(items) = val else { panic!("expected a list, got {}", val.type_name()) };
+    let rendered: Vec<String> = items.iter().map(|item| item.to_string()).collect();
+    assert_eq!(rendered, ["10", "[[ 9 10 11]\n [12 13 14]]", "[27 28 29]", "100", "[28 29 30 31]"]);
+
+    let mismatched = format!(r#"(io "save" "{}" (reshape (arange 4) '[1 4]))"#, file("x-004.npy"));
+    eval_exprs(&mismatched).expect("save mismatched shard");
+    for (src, message) in [
+        (format!(r#"(io "load" "{}")"#, file("x-*.npy")), "holds i32[4] rows"),
+        (format!(r#"(io "load" "{}")"#, file("y-*.npy")), "no file matches"),
+        (format!(r#"(io "load" "{}")"#, file("t-?.bin")), "need a dtype"),
+    ] {
+        let error = eval_exprs(&src).expect_err(&src).to_string();
+        assert!(error.contains(message), "{src}: unexpected error {error}");
+    }
+}
+
+#[test]
 fn test_io_formats() {
     use sheaf_compiler::interpreter::value::Value;
 
