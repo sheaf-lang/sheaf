@@ -358,6 +358,62 @@ fn test_io_sharded_arrays() {
 }
 
 #[test]
+fn test_io_safetensors_shards() {
+    use sheaf_compiler::interpreter::value::Value;
+
+    let dir = std::env::temp_dir().join(format!("sheaf_io_safetensors_shards_{}", std::process::id()));
+    struct Guard<'a>(&'a std::path::Path);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0);
+        }
+    }
+    let _cleanup = Guard(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(name).display().to_string();
+
+    let save = format!(
+        r#"
+        (do (io "save" "{one}" {{:h [{{:w (reshape (arange 6) '[2 3])}}]}})
+            (io "save" "{two}" {{:wte [1.5 2.5] :extra [0.0]}}))
+        "#,
+        one = file("model-00001-of-00002.safetensors"),
+        two = file("model-00002-of-00002.safetensors"),
+    );
+    eval_exprs(&save).expect("save shards");
+    let index = serde_json::json!({
+        "metadata": {"total_size": 0},
+        "weight_map": {
+            "h.0.w": "model-00001-of-00002.safetensors",
+            "wte": "model-00002-of-00002.safetensors",
+        },
+    });
+    std::fs::write(file("model.safetensors.index.json"), index.to_string()).unwrap();
+
+    let src = format!(
+        r#"[(io "load" "{glob}") (io "load" "{index}")]"#,
+        glob = file("model-*.safetensors"),
+        index = file("model.safetensors.index.json"),
+    );
+    let val = eval_exprs(&src).expect("load shards");
+    let Value::List(items) = val else { panic!("expected a list, got {}", val.type_name()) };
+    let keys = |value: &Value| match value {
+        Value::Dict(map) => map.keys().cloned().collect::<Vec<_>>(),
+        other => panic!("expected a dict, got {}", other.type_name()),
+    };
+    assert_eq!(keys(&items[0]), ["extra", "h", "wte"]);
+    assert_eq!(keys(&items[1]), ["h", "wte"]);
+    let Value::Dict(indexed) = &items[1] else { unreachable!() };
+    assert_eq!(indexed["wte"].to_string(), "[1.5 2.5]");
+
+    eval_exprs(&format!(r#"(io "save" "{}" {{:wte [0.0]}})"#, file("model-00003.safetensors")))
+        .expect("save duplicate shard");
+    let error = eval_exprs(&format!(r#"(io "load" "{}")"#, file("model-*.safetensors")))
+        .expect_err("duplicate tensor").to_string();
+    assert!(error.contains("tensor 'wte' is also in"), "{error}");
+}
+
+#[test]
 fn test_io_formats() {
     use sheaf_compiler::interpreter::value::Value;
 

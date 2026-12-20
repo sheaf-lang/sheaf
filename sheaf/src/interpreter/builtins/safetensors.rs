@@ -4,81 +4,134 @@
 //! contiguous numeric siblings (0, 1, 2, ...) become Value::List.
 
 use crate::core::error::SheafError;
+use crate::interpreter::array_file::expand_glob;
 use crate::interpreter::env::runtime_error;
 use crate::interpreter::value::{Dtype, Value};
 use ndarray::{ArrayD, IxDyn};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
-pub fn load_safetensors(data: &[u8]) -> Result<Value, SheafError> {
-    if data.len() < 8 {
-        return Err(runtime_error("safetensors: file too small"));
+/// Tensors by flat key, with the file each one came from.
+type FlatTensors = BTreeMap<String, (String, Value)>;
+
+/// Loads a safetensors file. Tensors are read one at a time, so the file is
+/// never held in memory as a whole.
+pub fn load_safetensors(path: &str) -> Result<Value, SheafError> {
+    let mut tensors = FlatTensors::new();
+    read_tensors(path, None, &mut tensors)?;
+    Ok(nest_tensors(tensors))
+}
+
+/// Loads the safetensors files matching `pattern` as one set of tensors.
+pub fn load_safetensors_glob(pattern: &str) -> Result<Value, SheafError> {
+    let mut tensors = FlatTensors::new();
+    for path in expand_glob(pattern)? {
+        read_tensors(&path, None, &mut tensors)?;
     }
+    Ok(nest_tensors(tensors))
+}
 
-    let header_size = u64::from_le_bytes([
-        data[0], data[1], data[2], data[3],
-        data[4], data[5], data[6], data[7],
-    ]) as usize;
-
-    let header_end = 8 + header_size;
-    if header_end > data.len() {
-        return Err(runtime_error(format!(
-            "safetensors: header size {} exceeds file length {}", header_size, data.len()
-        )));
+/// Loads the tensors listed in a HuggingFace shard index, such as
+/// `model.safetensors.index.json`, from the files next to it.
+pub fn load_safetensors_index(path: &str) -> Result<Value, SheafError> {
+    let error = |message: String| runtime_error(format!("io load '{path}': {message}"));
+    let text = std::fs::read_to_string(path).map_err(|e| error(e.to_string()))?;
+    let index: serde_json::Value = serde_json::from_str(&text).map_err(|e| error(e.to_string()))?;
+    let weight_map = index.get("weight_map").and_then(|map| map.as_object())
+        .ok_or_else(|| error("the index has no weight_map".into()))?;
+    let mut files: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for (key, file) in weight_map {
+        let file = file.as_str()
+            .ok_or_else(|| error(format!("the file of '{key}' is not a string")))?;
+        files.entry(file).or_default().insert(key.clone());
     }
+    let directory = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new(""));
+    let mut tensors = FlatTensors::new();
+    for (file, keys) in &files {
+        let shard = directory.join(file).to_string_lossy().into_owned();
+        read_tensors(&shard, Some(keys), &mut tensors)?;
+        if let Some(missing) = keys.iter().find(|key| !tensors.contains_key(*key)) {
+            return Err(error(format!("'{shard}' has no tensor '{missing}'")));
+        }
+    }
+    Ok(nest_tensors(tensors))
+}
 
-    let header: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_slice(&data[8..header_end])
-            .map_err(|e| runtime_error(format!("safetensors: invalid header: {}", e)))?;
+/// Reads the tensors of one file into `out`, or only those in `only`.
+fn read_tensors(
+    path: &str,
+    only: Option<&BTreeSet<String>>,
+    out: &mut FlatTensors,
+) -> Result<(), SheafError> {
+    let error = |message: String| runtime_error(format!("io load '{path}': {message}"));
+    let file = File::open(path).map_err(|e| error(e.to_string()))?;
+    let length = file.metadata().map_err(|e| error(e.to_string()))?.len();
+    let mut size = [0u8; 8];
+    file.read_exact_at(&mut size, 0).map_err(|_| error("file too small for a safetensors header".into()))?;
+    let header_size = u64::from_le_bytes(size);
+    let data_start = 8u64.checked_add(header_size).filter(|start| *start <= length)
+        .ok_or_else(|| error(format!("header size {header_size} exceeds file length {length}")))?;
+    let mut header = vec![0u8; header_size as usize];
+    file.read_exact_at(&mut header, 8).map_err(|e| error(e.to_string()))?;
+    let header: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&header)
+        .map_err(|e| error(format!("invalid header: {e}")))?;
+    let data_length = length - data_start;
 
-    let tensor_data = &data[header_end..];
-    let mut flat: BTreeMap<String, Value> = BTreeMap::new();
-
+    let mut raw = Vec::new();
     for (key, info) in &header {
-        if key == "__metadata__" {
+        if key == "__metadata__" || only.is_some_and(|keys| !keys.contains(key)) {
             continue;
         }
-
-        let obj = info.as_object()
-            .ok_or_else(|| runtime_error(format!("safetensors: '{}' must be object", key)))?;
-
-        let dtype_str = obj.get("dtype").and_then(|v| v.as_str())
-            .ok_or_else(|| runtime_error(format!("safetensors: '{}' missing dtype", key)))?;
-
-        let shape: Vec<usize> = obj.get("shape").and_then(|v| v.as_array())
-            .ok_or_else(|| runtime_error(format!("safetensors: '{}' missing shape", key)))?
-            .iter().filter_map(|x| x.as_u64().map(|n| n as usize)).collect();
-
-        let offsets = obj.get("data_offsets").and_then(|v| v.as_array())
-            .ok_or_else(|| runtime_error(format!("safetensors: '{}' missing data_offsets", key)))?;
-        let start = offsets.first().and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let end = offsets.get(1).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-
-        if end > tensor_data.len() {
-            return Err(runtime_error(format!(
-                "safetensors: '{}' offsets [{}, {}] exceed data length {}",
-                key, start, end, tensor_data.len()
+        let invalid = |message: &str| error(format!("tensor '{key}': {message}"));
+        let info = info.as_object().ok_or_else(|| invalid("entry is not an object"))?;
+        let dtype = info.get("dtype").and_then(|v| v.as_str())
+            .ok_or_else(|| invalid("missing dtype"))?;
+        let element_size = dtype_size(dtype)
+            .ok_or_else(|| invalid(&format!("unsupported dtype '{dtype}'")))?;
+        let shape = info.get("shape").and_then(|v| v.as_array())
+            .and_then(|dims| dims.iter().map(|d| d.as_u64().map(|d| d as usize)).collect::<Option<Vec<_>>>())
+            .ok_or_else(|| invalid("missing or malformed shape"))?;
+        let (start, end) = match info.get("data_offsets").and_then(|v| v.as_array()).map(Vec::as_slice) {
+            Some([start, end]) => start.as_u64().zip(end.as_u64())
+                .ok_or_else(|| invalid("malformed data_offsets"))?,
+            _ => return Err(invalid("missing or malformed data_offsets")),
+        };
+        if start > end || end > data_length {
+            return Err(invalid(&format!("offsets [{start}, {end}] exceed the data length {data_length}")));
+        }
+        let expected = shape.iter().product::<usize>() as u64 * element_size;
+        if end - start != expected {
+            return Err(invalid(&format!(
+                "shape {shape:?} of {dtype} needs {expected} bytes, the offsets span {}", end - start,
             )));
         }
 
-        let (values, sheaf_dtype) = decode_raw(&tensor_data[start..end], dtype_str)
-            .map_err(|msg| runtime_error(format!("safetensors: '{}': {}", key, msg)))?;
-
-        let expected: usize = if shape.is_empty() { 1 } else { shape.iter().product() };
-        if values.len() != expected {
-            return Err(runtime_error(format!(
-                "safetensors: '{}' shape {:?} expects {} elements, got {}",
-                key, shape, expected, values.len()
-            )));
+        raw.resize((end - start) as usize, 0);
+        file.read_exact_at(&mut raw, data_start + start).map_err(|e| invalid(&e.to_string()))?;
+        let (values, dtype) = decode_raw(&raw, dtype).map_err(|message| invalid(&message))?;
+        let data = ArrayD::from_shape_vec(IxDyn(&shape), values).map_err(|e| invalid(&e.to_string()))?;
+        if let Some((source, _)) = out.get(key) {
+            return Err(error(format!("tensor '{key}' is also in '{source}'")));
         }
-
-        let arr = ArrayD::from_shape_vec(IxDyn(&shape), values)
-            .map_err(|e| runtime_error(format!("safetensors: '{}' reshape: {}", key, e)))?;
-
-        flat.insert(key.clone(), Value::Tensor { data: Arc::new(arr), dtype: sheaf_dtype });
+        out.insert(key.clone(), (path.to_string(), Value::Tensor { data: Arc::new(data), dtype }));
     }
+    Ok(())
+}
 
-    Ok(nest_flat_keys(flat))
+fn dtype_size(dtype: &str) -> Option<u64> {
+    match dtype {
+        "BOOL" | "U8" => Some(1),
+        "F16" | "BF16" => Some(2),
+        "F32" | "I32" => Some(4),
+        "F64" | "I64" => Some(8),
+        _ => None,
+    }
+}
+
+fn nest_tensors(tensors: FlatTensors) -> Value {
+    nest_flat_keys(tensors.into_iter().map(|(key, (_, value))| (key, value)).collect())
 }
 
 fn decode_raw(raw: &[u8], dtype: &str) -> Result<(Vec<f32>, Dtype), String> {
@@ -364,6 +417,17 @@ fn tensor_to_entry(data: &ArrayD<f32>, dtype: Dtype) -> Result<TensorEntry, Shea
 mod tests {
     use super::*;
 
+    /// Loads safetensors bytes through a temporary file.
+    fn load_bytes(bytes: &[u8]) -> Result<Value, SheafError> {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("sheaf_safetensors_{}_{id}.safetensors", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let loaded = load_safetensors(&path.to_string_lossy());
+        std::fs::remove_file(&path).unwrap();
+        loaded
+    }
+
     fn typed_tensor(vals: &[f32], shape: &[usize], dtype: Dtype) -> Value {
         Value::Tensor {
             data: Arc::new(ArrayD::from_shape_vec(IxDyn(shape), vals.to_vec()).unwrap()),
@@ -421,7 +485,7 @@ mod tests {
 
         let bytes = save_safetensors(&root).unwrap();
         assert!(bytes.len() > 8);
-        let loaded = load_safetensors(&bytes).unwrap();
+        let loaded = load_bytes(&bytes).unwrap();
 
         assert_eq!(tdata(get(get(&loaded, "head"), "w")), tdata(get(get(&root, "head"), "w")));
         assert_eq!(
@@ -450,7 +514,7 @@ mod tests {
         for dtype in [Dtype::F16, Dtype::BF16] {
             let value = typed_tensor(&[1.0, -2.0], &[2], dtype);
             let bytes = save_safetensors(&value).unwrap();
-            let loaded = load_safetensors(&bytes).unwrap();
+            let loaded = load_bytes(&bytes).unwrap();
             assert!(matches!(get(&loaded, "tensor"), Value::Tensor { dtype: loaded_dtype, .. } if *loaded_dtype == dtype));
         }
     }

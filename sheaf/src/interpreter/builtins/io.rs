@@ -253,7 +253,7 @@ fn builtin_io(args: &[Value], _kw: &BTreeMap<String, Value>) -> R {
                         "io save '{}': text files hold strings, got {}", path, other.type_name()
                     ))),
                 },
-                Some(Format::Json) | None => {
+                Some(Format::Json | Format::SafetensorsIndex) | None => {
                     let json = value_to_json(value)?;
                     serde_json::to_vec(&json)
                         .map_err(|e| runtime_error(format!("io save: serialize: {}", e)))?
@@ -297,6 +297,11 @@ fn builtin_io(args: &[Value], _kw: &BTreeMap<String, Value>) -> R {
                     };
                     return Ok(Value::ArrayFile(Arc::new(array)));
                 }
+                Some(Format::Safetensors) if array_file::is_glob(path) => {
+                    return super::safetensors::load_safetensors_glob(path);
+                }
+                Some(Format::Safetensors) => return super::safetensors::load_safetensors(path),
+                Some(Format::SafetensorsIndex) => return super::safetensors::load_safetensors_index(path),
                 Some(Format::Text) => {
                     return std::fs::read_to_string(path)
                         .map(Value::String)
@@ -306,13 +311,12 @@ fn builtin_io(args: &[Value], _kw: &BTreeMap<String, Value>) -> R {
             }
             if array_file::is_glob(path) && !std::path::Path::new(path).exists() {
                 return Err(runtime_error(format!(
-                    "io load '{}': glob patterns only apply to .npy and raw binary files", path
+                    "io load '{}': glob patterns only apply to .npy, .safetensors and raw binary files", path
                 )));
             }
             let data = std::fs::read(path)
                 .map_err(|e| runtime_error(format!("io load '{}': {}", path, e)))?;
             match format {
-                Some(Format::Safetensors) => return super::safetensors::load_safetensors(&data),
                 // Before pickle output existed, save wrote .pkl files as JSON
                 // (examples/clevr/params.pkl is one), so those fall through to JSON.
                 Some(Format::Pickle) | None if data.first() == Some(&0x80) => {
@@ -338,6 +342,8 @@ fn builtin_io(args: &[Value], _kw: &BTreeMap<String, Value>) -> R {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Format {
     Safetensors,
+    /// HuggingFace shard index, `model.safetensors.index.json`
+    SafetensorsIndex,
     Npy,
     Raw,
     Pickle,
@@ -358,6 +364,9 @@ impl Format {
     }
 
     fn from_extension(path: &str) -> Option<Self> {
+        if path.ends_with(".safetensors.index.json") {
+            return Some(Self::SafetensorsIndex);
+        }
         let extension = std::path::Path::new(path).extension()?.to_str()?;
         match extension {
             "safetensors" => Some(Self::Safetensors),

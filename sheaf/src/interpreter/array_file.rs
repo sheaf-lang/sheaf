@@ -461,7 +461,7 @@ pub fn is_glob(path: &str) -> bool {
 /// Lists the files matching `pattern`, sorted by name. Wildcards are only
 /// supported in the file name, and like in a shell, they do not match a
 /// leading dot.
-fn expand_glob(pattern: &str) -> Result<Vec<String>, SheafError> {
+pub(crate) fn expand_glob(pattern: &str) -> Result<Vec<String>, SheafError> {
     let error = |message: String| runtime_error(format!("io load '{pattern}': {message}"));
     let path = std::path::Path::new(pattern);
     let name = path.file_name().and_then(|name| name.to_str())
