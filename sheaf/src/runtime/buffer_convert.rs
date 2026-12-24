@@ -9,7 +9,72 @@ use crate::interpreter::value::{Dtype, Value};
 use crate::runtime::iree_ffi::*;
 use ndarray::ArrayD;
 
-use super::device_buffer::libc_stderr;
+use super::device_buffer::{libc_stderr, DeviceBufferInner};
+use super::iree_session::IreeSession;
+
+/// Allocates a device buffer view holding a copy of `bytes`.
+unsafe fn allocate_buffer_view(
+    device: *mut iree_hal_device_t,
+    allocator: *mut iree_hal_allocator_t,
+    shape: &[iree_hal_dim_t],
+    element_type: iree_hal_element_type_t,
+    bytes: &[u8],
+) -> Result<*mut iree_hal_buffer_view_t, SheafError> {
+    let params = iree_hal_buffer_params_t {
+        usage: 3 | 3072,   // TRANSFER | DISPATCH_STORAGE
+        access: 7,         // ALL (read|write|discard)
+        type_: 50,         // DEVICE_LOCAL | HOST_VISIBLE
+        queue_affinity: IREE_HAL_QUEUE_AFFINITY_ANY,
+        min_alignment: 0,
+    };
+    let span = iree_const_byte_span_t {
+        data: bytes.as_ptr(),
+        data_length: bytes.len(),
+    };
+    let mut bv: *mut iree_hal_buffer_view_t = std::ptr::null_mut();
+    let status = unsafe {
+        iree_hal_buffer_view_allocate_buffer_copy(
+            device,
+            allocator,
+            shape.len(),
+            shape.as_ptr(),
+            element_type,
+            IREE_HAL_ENCODING_TYPE_DENSE_ROW_MAJOR,
+            params,
+            span,
+            &mut bv,
+        )
+    };
+    if !iree_status_is_ok(status) || bv.is_null() {
+        return Err(iree_err("failed to allocate IREE buffer view"));
+    }
+    Ok(bv)
+}
+
+/// Copies little-endian f16 or bf16 bits to the device as a tensor of
+/// `dtype`, without widening them to f32 on the host. Every supported
+/// target is little-endian, so the bits are copied as they are.
+pub fn upload_half_tensor(
+    session: &IreeSession,
+    bits: &[u8],
+    shape: &[usize],
+    dtype: Dtype,
+) -> Result<Value, SheafError> {
+    let element_type = match dtype {
+        Dtype::F16 => IREE_HAL_ELEMENT_TYPE_FLOAT_16,
+        Dtype::BF16 => IREE_HAL_ELEMENT_TYPE_BFLOAT_16,
+        other => return Err(iree_err(&format!("cannot upload {other} as a 16-bit tensor"))),
+    };
+    if bits.len() != shape.iter().product::<usize>() * 2 {
+        return Err(iree_err(&format!("{} bytes do not hold a {dtype} tensor of shape {shape:?}", bits.len())));
+    }
+    let dims: Vec<iree_hal_dim_t> = shape.iter().map(|&d| d as iree_hal_dim_t).collect();
+    let device = session.device_handle();
+    let bv = unsafe {
+        allocate_buffer_view(device.device, session.device_allocator_ptr(), &dims, element_type, bits)?
+    };
+    Ok(Value::DeviceBuffer(Arc::new(DeviceBufferInner::new(bv, Arc::clone(device), shape.to_vec(), dtype))))
+}
 
 pub(super) unsafe fn value_to_buffer_view(
     device: *mut iree_hal_device_t,
@@ -49,35 +114,7 @@ pub(super) unsafe fn value_to_buffer_view(
                     }
                 };
 
-                let params = iree_hal_buffer_params_t {
-                    usage: 3 | 3072,   // TRANSFER | DISPATCH_STORAGE
-                    access: 7,         // ALL (read|write|discard)
-                    type_: 50,         // DEVICE_LOCAL | HOST_VISIBLE
-                    queue_affinity: IREE_HAL_QUEUE_AFFINITY_ANY,
-                    min_alignment: 0,
-                };
-
-                let span = iree_const_byte_span_t {
-                    data: byte_data.as_ptr(),
-                    data_length: byte_data.len(),
-                };
-
-                let mut bv: *mut iree_hal_buffer_view_t = std::ptr::null_mut();
-                let status = iree_hal_buffer_view_allocate_buffer_copy(
-                    device,
-                    allocator,
-                    shape.len(),
-                    shape.as_ptr(),
-                    element_type,
-                    IREE_HAL_ENCODING_TYPE_DENSE_ROW_MAJOR,
-                    params,
-                    span,
-                    &mut bv,
-                );
-                if !iree_status_is_ok(status) || bv.is_null() {
-                    return Err(iree_err("failed to allocate IREE buffer view"));
-                }
-                Ok(bv)
+                allocate_buffer_view(device, allocator, &shape, element_type, &byte_data)
             }
             Value::Float(f) => {
                 let tensor = Value::Tensor {

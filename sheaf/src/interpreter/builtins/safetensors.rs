@@ -1,5 +1,6 @@
 //! SafeTensors format loader.
 //! Format: 8-byte LE header size + JSON header + raw tensor data.
+//! f16 and bf16 tensors go straight to the device, as DeviceBuffers.
 //! Flat dot-separated keys are auto-nested into hierarchical dicts;
 //! contiguous numeric siblings (0, 1, 2, ...) become Value::List.
 
@@ -8,6 +9,8 @@ use crate::interpreter::array_file::expand_glob;
 use crate::interpreter::env::runtime_error;
 use crate::interpreter::value::{Dtype, Value};
 use ndarray::{ArrayD, IxDyn};
+use crate::runtime::iree_session::IreeSession;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -16,19 +19,23 @@ use std::sync::Arc;
 /// Tensors by flat key, with the file each one came from.
 type FlatTensors = BTreeMap<String, (String, Value)>;
 
+/// Device session for 16-bit tensors, opened on the first one of a load.
+type HalfSession = OnceCell<Option<Arc<IreeSession>>>;
+
 /// Loads a safetensors file. Tensors are read one at a time, so the file is
 /// never held in memory as a whole.
 pub fn load_safetensors(path: &str) -> Result<Value, SheafError> {
     let mut tensors = FlatTensors::new();
-    read_tensors(path, None, &mut tensors)?;
+    read_tensors(path, None, &HalfSession::new(), &mut tensors)?;
     Ok(nest_tensors(tensors))
 }
 
 /// Loads the safetensors files matching `pattern` as one set of tensors.
 pub fn load_safetensors_glob(pattern: &str) -> Result<Value, SheafError> {
     let mut tensors = FlatTensors::new();
+    let session = HalfSession::new();
     for path in expand_glob(pattern)? {
-        read_tensors(&path, None, &mut tensors)?;
+        read_tensors(&path, None, &session, &mut tensors)?;
     }
     Ok(nest_tensors(tensors))
 }
@@ -49,9 +56,10 @@ pub fn load_safetensors_index(path: &str) -> Result<Value, SheafError> {
     }
     let directory = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new(""));
     let mut tensors = FlatTensors::new();
+    let session = HalfSession::new();
     for (file, keys) in &files {
         let shard = directory.join(file).to_string_lossy().into_owned();
-        read_tensors(&shard, Some(keys), &mut tensors)?;
+        read_tensors(&shard, Some(keys), &session, &mut tensors)?;
         if let Some(missing) = keys.iter().find(|key| !tensors.contains_key(*key)) {
             return Err(error(format!("'{shard}' has no tensor '{missing}'")));
         }
@@ -63,6 +71,7 @@ pub fn load_safetensors_index(path: &str) -> Result<Value, SheafError> {
 fn read_tensors(
     path: &str,
     only: Option<&BTreeSet<String>>,
+    session: &HalfSession,
     out: &mut FlatTensors,
 ) -> Result<(), SheafError> {
     let error = |message: String| runtime_error(format!("io load '{path}': {message}"));
@@ -110,14 +119,42 @@ fn read_tensors(
 
         raw.resize((end - start) as usize, 0);
         file.read_exact_at(&mut raw, data_start + start).map_err(|e| invalid(&e.to_string()))?;
-        let (values, dtype) = decode_raw(&raw, dtype).map_err(|message| invalid(&message))?;
-        let data = ArrayD::from_shape_vec(IxDyn(&shape), values).map_err(|e| invalid(&e.to_string()))?;
+        let half = match dtype {
+            "F16" => Some(Dtype::F16),
+            "BF16" => Some(Dtype::BF16),
+            _ => None,
+        };
+        let value = if let Some(half) = half
+            && let Some(session) = device_session(session)
+        {
+            crate::runtime::buffer_convert::upload_half_tensor(session, &raw, &shape, half)
+                .map_err(|e| invalid(&e.to_string()))?
+        } else {
+            let (values, dtype) = decode_raw(&raw, dtype).map_err(|message| invalid(&message))?;
+            let data = ArrayD::from_shape_vec(IxDyn(&shape), values).map_err(|e| invalid(&e.to_string()))?;
+            Value::Tensor { data: Arc::new(data), dtype }
+        };
         if let Some((source, _)) = out.get(key) {
             return Err(error(format!("tensor '{key}' is also in '{source}'")));
         }
-        out.insert(key.clone(), (path.to_string(), Value::Tensor { data: Arc::new(data), dtype }));
+        out.insert(key.clone(), (path.to_string(), value));
     }
     Ok(())
+}
+
+/// Keeping f16 and bf16 tensors on the device avoids widening them to f32
+/// on the host, which would double their size. Without a device session,
+/// they stay on the host.
+fn device_session(session: &HalfSession) -> Option<&Arc<IreeSession>> {
+    session.get_or_init(|| match crate::runtime::iree_session::shared_session() {
+        Ok(session) => Some(session),
+        Err(error) => {
+            if crate::core::config::verbosity() >= 1 {
+                crate::sheaf_msg!("io load: no device ({error}), 16-bit tensors stay on the host as f32");
+            }
+            None
+        }
+    }).as_ref()
 }
 
 fn dtype_size(dtype: &str) -> Option<u64> {
@@ -515,7 +552,14 @@ mod tests {
             let value = typed_tensor(&[1.0, -2.0], &[2], dtype);
             let bytes = save_safetensors(&value).unwrap();
             let loaded = load_bytes(&bytes).unwrap();
-            assert!(matches!(get(&loaded, "tensor"), Value::Tensor { dtype: loaded_dtype, .. } if *loaded_dtype == dtype));
+            let loaded_dtype = match get(&loaded, "tensor") {
+                Value::Tensor { dtype, .. } => *dtype,
+                Value::DeviceBuffer(buffer) => buffer.dtype,
+                other => panic!("expected a tensor, got {}", other.type_name()),
+            };
+            assert_eq!(loaded_dtype, dtype);
+            let host = get(&loaded, "tensor").ensure_host().unwrap();
+            assert_eq!(tdata(&host).as_slice().unwrap(), [1.0, -2.0]);
         }
     }
 
