@@ -450,6 +450,9 @@ fn test_io_formats() {
     assert_eq!(field("s"), "hi");
     assert_eq!(field("t"), "nil");
     assert_eq!(items[1].to_string(), "[[0 1 2]\n [3 4 5]]");
+    let converted = format!(r#"(get (io "load" "{}" :safetensors :dtype :f32) :w)"#, file("w.dat"));
+    let converted = eval_exprs(&converted).expect("load with :dtype");
+    assert!(matches!(converted, Value::Tensor { dtype: sheaf_compiler::interpreter::value::Dtype::I32, .. }));
     assert_eq!(items[2].to_string(), "a\nb");
     assert_eq!(std::fs::read(file("w.pkl")).unwrap()[..2], [0x80, 3]);
 
@@ -461,6 +464,9 @@ fn test_io_formats() {
         (format!(r#"(io "load" "{}")"#, file("w.dat")), "unsupported format"),
         (format!(r#"(io "load" "{}" :f32)"#, file("w.pkl")), "only applies"),
         (format!(r#"(io "save" "{}" 42)"#, file("x.txt")), "text files hold strings"),
+        (format!(r#"(io "load" "{}" :safetensors :dtype :i32)"#, file("w.dat")), "takes :f16, :bf16 or :f32"),
+        (format!(r#"(io "load" "{}" :dtype :f16 :dtype :f32)"#, file("w.dat")), "given twice"),
+        (format!(r#"(io "load" "{}" :dtype :f16)"#, file("w.pkl")), "only applies to safetensors"),
     ] {
         let error = eval_exprs(&src).expect_err(&src).to_string();
         assert!(error.contains(message), "{src}: unexpected error {error}");

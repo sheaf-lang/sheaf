@@ -9,7 +9,7 @@ use crate::interpreter::value::{Dtype, Value};
 use crate::runtime::iree_ffi::*;
 use ndarray::ArrayD;
 
-use super::device_buffer::{libc_stderr, DeviceBufferInner};
+use super::device_buffer::{libc_stderr, DeviceBufferInner, IreeDeviceHandle};
 use super::iree_session::IreeSession;
 
 /// Allocates a device buffer view holding a copy of `bytes`.
@@ -51,29 +51,85 @@ unsafe fn allocate_buffer_view(
     Ok(bv)
 }
 
-/// Copies little-endian f16 or bf16 bits to the device as a tensor of
-/// `dtype`, without widening them to f32 on the host. Every supported
-/// target is little-endian, so the bits are copied as they are.
-pub fn upload_half_tensor(
-    session: &IreeSession,
-    bits: &[u8],
-    shape: &[usize],
+/// A 16-bit device tensor filled in order by `write`, so that a tensor can
+/// be uploaded from a file in bounded chunks. Every supported target is
+/// little-endian, so little-endian bits are copied as they are.
+pub struct HalfTensorUpload {
+    bv: *mut iree_hal_buffer_view_t,
+    device: Arc<IreeDeviceHandle>,
+    shape: Vec<usize>,
     dtype: Dtype,
-) -> Result<Value, SheafError> {
-    let element_type = match dtype {
-        Dtype::F16 => IREE_HAL_ELEMENT_TYPE_FLOAT_16,
-        Dtype::BF16 => IREE_HAL_ELEMENT_TYPE_BFLOAT_16,
-        other => return Err(iree_err(&format!("cannot upload {other} as a 16-bit tensor"))),
-    };
-    if bits.len() != shape.iter().product::<usize>() * 2 {
-        return Err(iree_err(&format!("{} bytes do not hold a {dtype} tensor of shape {shape:?}", bits.len())));
+    written: u64,
+    size: u64,
+}
+
+impl HalfTensorUpload {
+    /// Allocates an uninitialized f16 or bf16 tensor of `shape` on the device.
+    pub fn new(session: &IreeSession, shape: &[usize], dtype: Dtype) -> Result<Self, SheafError> {
+        let element_type = match dtype {
+            Dtype::F16 => IREE_HAL_ELEMENT_TYPE_FLOAT_16,
+            Dtype::BF16 => IREE_HAL_ELEMENT_TYPE_BFLOAT_16,
+            other => return Err(iree_err(&format!("cannot upload {other} as a 16-bit tensor"))),
+        };
+        let dims: Vec<iree_hal_dim_t> = shape.iter().map(|&d| d as iree_hal_dim_t).collect();
+        let device = Arc::clone(session.device_handle());
+        let bv = unsafe {
+            allocate_buffer_view(device.device, session.device_allocator_ptr(), &dims, element_type, &[])?
+        };
+        Ok(Self {
+            bv,
+            device,
+            shape: shape.to_vec(),
+            dtype,
+            written: 0,
+            size: shape.iter().product::<usize>() as u64 * 2,
+        })
     }
-    let dims: Vec<iree_hal_dim_t> = shape.iter().map(|&d| d as iree_hal_dim_t).collect();
-    let device = session.device_handle();
-    let bv = unsafe {
-        allocate_buffer_view(device.device, session.device_allocator_ptr(), &dims, element_type, bits)?
-    };
-    Ok(Value::DeviceBuffer(Arc::new(DeviceBufferInner::new(bv, Arc::clone(device), shape.to_vec(), dtype))))
+
+    /// Copies the next `bytes` of the tensor to the device.
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), SheafError> {
+        let length = bytes.len() as u64;
+        if self.written + length > self.size {
+            return Err(iree_err(&format!("{} bytes overflow a {} tensor of shape {:?}", self.written + length, self.dtype, self.shape)));
+        }
+        let status = unsafe {
+            iree_hal_device_transfer_h2d(
+                self.device.device,
+                bytes.as_ptr() as *const c_void,
+                iree_hal_buffer_view_buffer(self.bv),
+                self.written,
+                length,
+                0,
+                iree_timeout_t::infinite(),
+            )
+        };
+        if !iree_status_is_ok(status) {
+            unsafe { iree_status_free(status) };
+            return Err(iree_err("h2d transfer failed"));
+        }
+        self.written += length;
+        Ok(())
+    }
+
+    /// Returns the tensor once every byte has been written.
+    pub fn finish(mut self) -> Result<Value, SheafError> {
+        if self.written != self.size {
+            return Err(iree_err(&format!(
+                "{} of {} bytes written to a {} tensor of shape {:?}", self.written, self.size, self.dtype, self.shape,
+            )));
+        }
+        let bv = std::mem::replace(&mut self.bv, std::ptr::null_mut());
+        let shape = std::mem::take(&mut self.shape);
+        Ok(Value::DeviceBuffer(Arc::new(DeviceBufferInner::new(bv, Arc::clone(&self.device), shape, self.dtype))))
+    }
+}
+
+impl Drop for HalfTensorUpload {
+    fn drop(&mut self) {
+        if !self.bv.is_null() {
+            unsafe { iree_hal_buffer_view_release(self.bv) };
+        }
+    }
 }
 
 pub(super) unsafe fn value_to_buffer_view(

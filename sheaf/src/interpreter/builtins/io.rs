@@ -1,4 +1,5 @@
 use super::*;
+use super::safetensors::LoadOptions;
 use crate::interpreter::array_file::{self, ArrayFile, StorageType};
 use std::sync::Arc;
 
@@ -264,14 +265,22 @@ fn builtin_io(args: &[Value], _kw: &BTreeMap<String, Value>) -> R {
             Ok(Value::Nil)
         }
         "load" => {
-            if !(2..=3).contains(&args.len()) {
-                return Err(runtime_error(format!("io load: expected 2 or 3 arguments, got {}", args.len())));
+            if args.len() < 2 {
+                return Err(arity_error("io load", 2, args.len()));
             }
             let path = match args.get(1) {
                 Some(Value::String(s)) => s,
                 _ => return Err(runtime_error("io load: expected path string")),
             };
-            let (format, storage) = resolve_format(path, hint_argument(args.get(2), "io load")?, "io load")?;
+            let (hint, options) = load_arguments(&args[2..])?;
+            let (format, storage) = resolve_format(path, hint, "io load")?;
+            if options.dtype.is_some()
+                && !matches!(format, Some(Format::Safetensors | Format::SafetensorsIndex))
+            {
+                return Err(runtime_error(format!(
+                    "io load '{}': the :dtype option only applies to safetensors files", path
+                )));
+            }
             match format {
                 Some(Format::Npy) => {
                     if storage.is_some() {
@@ -298,10 +307,12 @@ fn builtin_io(args: &[Value], _kw: &BTreeMap<String, Value>) -> R {
                     return Ok(Value::ArrayFile(Arc::new(array)));
                 }
                 Some(Format::Safetensors) if array_file::is_glob(path) => {
-                    return super::safetensors::load_safetensors_glob(path);
+                    return super::safetensors::load_safetensors_glob(path, options);
                 }
-                Some(Format::Safetensors) => return super::safetensors::load_safetensors(path),
-                Some(Format::SafetensorsIndex) => return super::safetensors::load_safetensors_index(path),
+                Some(Format::Safetensors) => return super::safetensors::load_safetensors(path, options),
+                Some(Format::SafetensorsIndex) => {
+                    return super::safetensors::load_safetensors_index(path, options);
+                }
                 Some(Format::Text) => {
                     return std::fs::read_to_string(path)
                         .map(Value::String)
@@ -406,6 +417,42 @@ fn hint_argument(arg: Option<&Value>, context: &str) -> Result<Hint, SheafError>
     }
 }
 
+/// Arguments of load after the path: an optional format hint or storage
+/// dtype, then options, as in `(io "load" path :dtype :f16)`.
+fn load_arguments(args: &[Value]) -> Result<(Hint, LoadOptions), SheafError> {
+    let mut hint = Hint::None;
+    let mut options = LoadOptions::default();
+    let mut index = 0;
+    while index < args.len() {
+        match &args[index] {
+            Value::Keyword(name) if name == "dtype" => {
+                let dtype = match args.get(index + 1) {
+                    Some(Value::Keyword(dtype)) => Dtype::from_keyword(dtype).filter(|dtype| dtype.is_float()),
+                    _ => None,
+                };
+                let dtype = dtype.ok_or_else(|| runtime_error(
+                    "io load: the :dtype argument takes :f16, :bf16 or :f32",
+                ))?;
+                if options.dtype.replace(dtype).is_some() {
+                    return Err(runtime_error("io load: the :dtype argument is given twice"));
+                }
+                index += 2;
+            }
+            arg if index == 0 => {
+                hint = hint_argument(Some(arg), "io load")?;
+                index += 1;
+            }
+            arg => {
+                return Err(runtime_error(format!(
+                    "io load: unexpected argument {}, options go after the format, as in :dtype :f16",
+                    arg.short_desc()
+                )));
+            }
+        }
+    }
+    Ok((hint, options))
+}
+
 /// Resolves the format of a file from the hint, or else from its extension.
 /// A dtype applies to .npy files and raw binary files, the default when a
 /// dtype is given.
@@ -420,6 +467,10 @@ fn resolve_format(
         Hint::Dtype(storage) => match Format::from_extension(path) {
             Some(Format::Npy) => Ok((Some(Format::Npy), Some(storage))),
             None | Some(Format::Raw) => Ok((Some(Format::Raw), Some(storage))),
+            Some(Format::Safetensors | Format::SafetensorsIndex) => Err(runtime_error(format!(
+                "{} '{}': safetensors files store their dtypes, convert them with :dtype :f16, :bf16 or :f32",
+                context, path
+            ))),
             Some(_) => Err(runtime_error(format!(
                 "{} '{}': a dtype only applies to .npy and raw binary files", context, path
             ))),

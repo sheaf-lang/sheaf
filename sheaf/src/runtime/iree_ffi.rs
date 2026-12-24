@@ -248,6 +248,15 @@ unsafe extern "C" {
     ) -> iree_status_t;
 
     // Device-to-host transfer (for GPU buffers)
+    pub fn iree_hal_device_transfer_h2d(
+        device: *mut iree_hal_device_t,
+        source: *const c_void,
+        target: *mut iree_hal_buffer_t,
+        target_offset: iree_device_size_t,
+        data_length: iree_device_size_t,
+        flags: u32,
+        timeout: iree_timeout_t,
+    ) -> iree_status_t;
     pub fn iree_hal_device_transfer_d2h(
         device: *mut iree_hal_device_t,
         source: *mut iree_hal_buffer_t,
