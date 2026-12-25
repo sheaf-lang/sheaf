@@ -36,18 +36,43 @@ pub const IREE_HAL_ELEMENT_TYPE_INT_32: u32 = (0x10 << 24) | 32;
 pub const IREE_HAL_ENCODING_TYPE_DENSE_ROW_MAJOR: u32 = 1;
 pub const IREE_HAL_QUEUE_AFFINITY_ANY: u64 = u64::MAX;
 
+// Memory types, access and usage bits from iree/hal/buffer.h.
+pub const IREE_HAL_MEMORY_TYPE_HOST_VISIBLE: iree_hal_memory_type_t = 1 << 1;
+pub const IREE_HAL_MEMORY_TYPE_DEVICE_VISIBLE: iree_hal_memory_type_t = 1 << 4;
+pub const IREE_HAL_MEMORY_TYPE_DEVICE_LOCAL: iree_hal_memory_type_t =
+    IREE_HAL_MEMORY_TYPE_DEVICE_VISIBLE | (1 << 5);
+pub const IREE_HAL_MEMORY_ACCESS_READ: iree_hal_memory_access_t = 1 << 0;
+pub const IREE_HAL_MEMORY_ACCESS_WRITE: iree_hal_memory_access_t = 1 << 1;
+pub const IREE_HAL_MEMORY_ACCESS_DISCARD: iree_hal_memory_access_t = 1 << 2;
+pub const IREE_HAL_MEMORY_ACCESS_ALL: iree_hal_memory_access_t =
+    IREE_HAL_MEMORY_ACCESS_READ | IREE_HAL_MEMORY_ACCESS_WRITE | IREE_HAL_MEMORY_ACCESS_DISCARD;
+pub const IREE_HAL_BUFFER_USAGE_TRANSFER_SOURCE: iree_hal_buffer_usage_t = 1 << 0;
+pub const IREE_HAL_BUFFER_USAGE_TRANSFER_TARGET: iree_hal_buffer_usage_t = 1 << 1;
+pub const IREE_HAL_BUFFER_USAGE_TRANSFER: iree_hal_buffer_usage_t =
+    IREE_HAL_BUFFER_USAGE_TRANSFER_SOURCE | IREE_HAL_BUFFER_USAGE_TRANSFER_TARGET;
+pub const IREE_HAL_BUFFER_USAGE_DISPATCH_STORAGE_READ: iree_hal_buffer_usage_t = 1 << 10;
+pub const IREE_HAL_BUFFER_USAGE_DISPATCH_STORAGE_WRITE: iree_hal_buffer_usage_t = 1 << 11;
+pub const IREE_HAL_BUFFER_USAGE_DISPATCH_STORAGE: iree_hal_buffer_usage_t =
+    IREE_HAL_BUFFER_USAGE_DISPATCH_STORAGE_READ | IREE_HAL_BUFFER_USAGE_DISPATCH_STORAGE_WRITE;
+
 #[cfg(test)]
 mod tests {
-    use super::{
-        IREE_HAL_ELEMENT_TYPE_BFLOAT_16, IREE_HAL_ELEMENT_TYPE_FLOAT_16,
-        IREE_HAL_ELEMENT_TYPE_INT_32,
-    };
+    use super::*;
 
     #[test]
     fn uses_iree_hal_element_type_encodings() {
         assert_eq!(IREE_HAL_ELEMENT_TYPE_FLOAT_16, 0x2100_0010);
         assert_eq!(IREE_HAL_ELEMENT_TYPE_BFLOAT_16, 0x2200_0010);
         assert_eq!(IREE_HAL_ELEMENT_TYPE_INT_32, 0x1000_0020);
+    }
+
+    #[test]
+    fn uses_iree_hal_buffer_bits() {
+        assert_eq!(IREE_HAL_MEMORY_TYPE_HOST_VISIBLE, 2);
+        assert_eq!(IREE_HAL_MEMORY_TYPE_DEVICE_LOCAL, 48);
+        assert_eq!(IREE_HAL_MEMORY_ACCESS_ALL, 7);
+        assert_eq!(IREE_HAL_BUFFER_USAGE_TRANSFER, 3);
+        assert_eq!(IREE_HAL_BUFFER_USAGE_DISPATCH_STORAGE, 3072);
     }
 }
 

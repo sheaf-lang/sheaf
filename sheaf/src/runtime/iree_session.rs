@@ -70,7 +70,8 @@ use crate::runtime::iree_ffi::*;
 
 use super::buffer_cache::{BufferViewCache, TensorFingerprint};
 use super::buffer_convert::{
-    buffer_view_to_value, flatten_values, iree_err, unflatten_value, value_to_buffer_view,
+    buffer_view_to_value, flatten_values, iree_err, unflatten_value, upload_buffer_params,
+    value_to_buffer_view,
 };
 use super::device_buffer::{libc_stderr, suppress_stderr, restore_stderr};
 
@@ -256,6 +257,11 @@ impl IreeSession {
         &self.driver_name
     }
 
+    /// Allocation parameters of the tensors this session uploads.
+    pub fn upload_buffer_params(&self) -> iree_hal_buffer_params_t {
+        upload_buffer_params(&self.driver_name)
+    }
+
     fn report_profile(&self) {
         if !self.profile {
             return;
@@ -353,6 +359,7 @@ impl IreeSession {
             let alloc = system_allocator();
             let device = iree_runtime_session_device(self.session);
             let device_alloc = iree_runtime_session_device_allocator(self.session);
+            let upload_params = self.upload_buffer_params();
 
             let t0 = if self.profile { Some(std::time::Instant::now()) } else { None };
 
@@ -377,7 +384,7 @@ impl IreeSession {
                     buffer_view
                 } else {
                     if self.profile { self.n_cache_misses.fetch_add(1, Ordering::Relaxed); }
-                    let new_bv = match value_to_buffer_view(device, device_alloc, val) {
+                    let new_bv = match value_to_buffer_view(device, device_alloc, upload_params, val) {
                         Ok(view) => view,
                         Err(error) => {
                             // The list releases retained arguments on failure.
@@ -496,6 +503,7 @@ impl IreeSession {
             let alloc = system_allocator();
             let device = iree_runtime_session_device(self.session);
             let device_alloc = iree_runtime_session_device_allocator(self.session);
+            let upload_params = self.upload_buffer_params();
 
             let t0 = if self.profile { Some(std::time::Instant::now()) } else { None };
 
@@ -542,7 +550,7 @@ impl IreeSession {
                                 buffer_view
                             } else {
                                 if self.profile { self.n_cache_misses.fetch_add(1, Ordering::Relaxed); }
-                                let new_bv = match value_to_buffer_view(device, device_alloc, val) {
+                                let new_bv = match value_to_buffer_view(device, device_alloc, upload_params, val) {
                                     Ok(view) => view,
                                     Err(error) => {
                                         // The list releases retained arguments on failure.

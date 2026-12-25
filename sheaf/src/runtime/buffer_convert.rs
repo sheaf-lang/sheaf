@@ -12,21 +12,38 @@ use ndarray::ArrayD;
 use super::device_buffer::{libc_stderr, DeviceBufferInner, IreeDeviceHandle};
 use super::iree_session::IreeSession;
 
+/// Allocation parameters of the tensors uploaded to a device opened with
+/// IREE driver `driver`. These buffers are filled and read back through
+/// queue transfers and are never mapped by Sheaf.
+///
+/// CUDA serves DEVICE_LOCAL | HOST_VISIBLE with managed memory, and
+/// allocating then prefetching a multi-gigabyte managed buffer can stall
+/// indefinitely, so CUDA asks for DEVICE_LOCAL alone. The other drivers keep
+/// host visibility: on Apple Silicon, Metal then gives shared storage, which
+/// the host fills directly instead of through a staging buffer.
+pub(super) fn upload_buffer_params(driver: &str) -> iree_hal_buffer_params_t {
+    let type_ = match driver {
+        "cuda" => IREE_HAL_MEMORY_TYPE_DEVICE_LOCAL,
+        _ => IREE_HAL_MEMORY_TYPE_DEVICE_LOCAL | IREE_HAL_MEMORY_TYPE_HOST_VISIBLE,
+    };
+    iree_hal_buffer_params_t {
+        usage: IREE_HAL_BUFFER_USAGE_TRANSFER | IREE_HAL_BUFFER_USAGE_DISPATCH_STORAGE,
+        access: IREE_HAL_MEMORY_ACCESS_ALL,
+        type_,
+        queue_affinity: IREE_HAL_QUEUE_AFFINITY_ANY,
+        min_alignment: 0,
+    }
+}
+
 /// Allocates a device buffer view holding a copy of `bytes`.
 unsafe fn allocate_buffer_view(
     device: *mut iree_hal_device_t,
     allocator: *mut iree_hal_allocator_t,
+    params: iree_hal_buffer_params_t,
     shape: &[iree_hal_dim_t],
     element_type: iree_hal_element_type_t,
     bytes: &[u8],
 ) -> Result<*mut iree_hal_buffer_view_t, SheafError> {
-    let params = iree_hal_buffer_params_t {
-        usage: 3 | 3072,   // TRANSFER | DISPATCH_STORAGE
-        access: 7,         // ALL (read|write|discard)
-        type_: 50,         // DEVICE_LOCAL | HOST_VISIBLE
-        queue_affinity: IREE_HAL_QUEUE_AFFINITY_ANY,
-        min_alignment: 0,
-    };
     let span = iree_const_byte_span_t {
         data: bytes.as_ptr(),
         data_length: bytes.len(),
@@ -49,6 +66,47 @@ unsafe fn allocate_buffer_view(
         return Err(iree_err("failed to allocate IREE buffer view"));
     }
     Ok(bv)
+}
+
+/// Largest single device to host copy. Reading a buffer the host cannot map
+/// goes through a staging buffer as large as the copy, pinned host memory
+/// on CUDA, so large tensors are read in pieces of this size.
+const READ_CHUNK_BYTES: usize = 4 << 20;
+
+/// Copies `size_of_val(out)` bytes of `buffer`, from byte `start`, into `out`.
+pub(super) unsafe fn read_device_buffer<T: Copy>(
+    device: *mut iree_hal_device_t,
+    buffer: *mut iree_hal_buffer_t,
+    start: u64,
+    out: &mut [T],
+    what: &str,
+) -> Result<(), SheafError> {
+    let base = out.as_mut_ptr().cast::<u8>();
+    let length = std::mem::size_of_val(out);
+    let mut offset = 0;
+    while offset < length {
+        let size = READ_CHUNK_BYTES.min(length - offset);
+        let status = unsafe {
+            iree_hal_device_transfer_d2h(
+                device,
+                buffer,
+                start + offset as u64,
+                base.add(offset).cast::<c_void>(),
+                size as u64,
+                0,
+                iree_timeout_t::infinite(),
+            )
+        };
+        if !iree_status_is_ok(status) {
+            unsafe {
+                iree_status_fprint(libc_stderr(), status);
+                iree_status_free(status);
+            }
+            return Err(iree_err(&format!("d2h transfer failed ({what})")));
+        }
+        offset += size;
+    }
+    Ok(())
 }
 
 /// A 16-bit device tensor filled in order by `write`, so that a tensor can
@@ -74,7 +132,14 @@ impl HalfTensorUpload {
         let dims: Vec<iree_hal_dim_t> = shape.iter().map(|&d| d as iree_hal_dim_t).collect();
         let device = Arc::clone(session.device_handle());
         let bv = unsafe {
-            allocate_buffer_view(device.device, session.device_allocator_ptr(), &dims, element_type, &[])?
+            allocate_buffer_view(
+                device.device,
+                session.device_allocator_ptr(),
+                session.upload_buffer_params(),
+                &dims,
+                element_type,
+                &[],
+            )?
         };
         Ok(Self {
             bv,
@@ -135,6 +200,7 @@ impl Drop for HalfTensorUpload {
 pub(super) unsafe fn value_to_buffer_view(
     device: *mut iree_hal_device_t,
     allocator: *mut iree_hal_allocator_t,
+    params: iree_hal_buffer_params_t,
     val: &Value,
 ) -> Result<*mut iree_hal_buffer_view_t, SheafError> {
     unsafe {
@@ -170,28 +236,28 @@ pub(super) unsafe fn value_to_buffer_view(
                     }
                 };
 
-                allocate_buffer_view(device, allocator, &shape, element_type, &byte_data)
+                allocate_buffer_view(device, allocator, params, &shape, element_type, &byte_data)
             }
             Value::Float(f) => {
                 let tensor = Value::Tensor {
                     data: Arc::new(ArrayD::from_elem(vec![], *f)),
                     dtype: Dtype::F32,
                 };
-                value_to_buffer_view(device, allocator, &tensor)
+                value_to_buffer_view(device, allocator, params, &tensor)
             }
             Value::Int(n) => {
                 let tensor = Value::Tensor {
                     data: Arc::new(ArrayD::from_elem(vec![], *n as f32)),
                     dtype: Dtype::F32,
                 };
-                value_to_buffer_view(device, allocator, &tensor)
+                value_to_buffer_view(device, allocator, params, &tensor)
             }
             Value::Bool(b) => {
                 let tensor = Value::Tensor {
                     data: Arc::new(ArrayD::from_elem(vec![], if *b { 1.0f32 } else { 0.0f32 })),
                     dtype: Dtype::F32,
                 };
-                value_to_buffer_view(device, allocator, &tensor)
+                value_to_buffer_view(device, allocator, params, &tensor)
             }
             Value::List(values) if val.numeric_list_elements().is_some() => {
                 let values: Result<Vec<f32>, _> = values.iter()
@@ -200,7 +266,7 @@ pub(super) unsafe fn value_to_buffer_view(
                 let values = values?;
                 let tensor = Value::tensor_f32(ArrayD::from_shape_vec(vec![values.len()], values)
                     .map_err(|error| iree_err(&format!("numeric list shape: {error}")))?);
-                value_to_buffer_view(device, allocator, &tensor)
+                value_to_buffer_view(device, allocator, params, &tensor)
             }
             Value::DeviceBuffer(db) => {
                 // Return a retained reference.
@@ -230,58 +296,23 @@ pub(super) unsafe fn buffer_view_to_value(
         let buf = iree_hal_buffer_view_buffer(bv);
 
         let (f32_data, dtype) = if elem_type == IREE_HAL_ELEMENT_TYPE_FLOAT_32 {
-            let byte_len = n_elems * 4;
             let mut f32_buf: Vec<f32> = vec![0.0; n_elems];
-            let status = iree_hal_device_transfer_d2h(
-                device, buf, 0,
-                f32_buf.as_mut_ptr() as *mut c_void,
-                byte_len as u64, 0, iree_timeout_t::infinite(),
-            );
-            if !iree_status_is_ok(status) {
-                iree_status_fprint(libc_stderr(), status);
-                return Err(iree_err("failed to read IREE buffer data"));
-            }
+            read_device_buffer(device, buf, 0, &mut f32_buf, "f32")?;
             (f32_buf, Dtype::F32)
         } else if elem_type == IREE_HAL_ELEMENT_TYPE_FLOAT_16 {
-            let byte_len = n_elems * 2;
             let mut raw: Vec<u16> = vec![0; n_elems];
-            let status = iree_hal_device_transfer_d2h(
-                device, buf, 0, raw.as_mut_ptr() as *mut c_void, byte_len as u64, 0,
-                iree_timeout_t::infinite(),
-            );
-            if !iree_status_is_ok(status) {
-                iree_status_fprint(libc_stderr(), status);
-                return Err(iree_err("failed to read IREE buffer data (f16)"));
-            }
+            read_device_buffer(device, buf, 0, &mut raw, "f16")?;
             (raw.iter().map(|&bits| crate::core::dtype::f16_bits_to_f32(bits)).collect(), Dtype::F16)
         } else if elem_type == IREE_HAL_ELEMENT_TYPE_BFLOAT_16 {
-            let byte_len = n_elems * 2;
             let mut raw: Vec<u16> = vec![0; n_elems];
-            let status = iree_hal_device_transfer_d2h(
-                device, buf, 0,
-                raw.as_mut_ptr() as *mut c_void,
-                byte_len as u64, 0, iree_timeout_t::infinite(),
-            );
-            if !iree_status_is_ok(status) {
-                iree_status_fprint(libc_stderr(), status);
-                return Err(iree_err("failed to read IREE buffer data (bf16)"));
-            }
+            read_device_buffer(device, buf, 0, &mut raw, "bf16")?;
             let f32_buf: Vec<f32> = raw.iter()
                 .map(|&bits| crate::core::dtype::bf16_bits_to_f32(bits))
                 .collect();
             (f32_buf, Dtype::BF16)
         } else if elem_type == IREE_HAL_ELEMENT_TYPE_INT_32 {
-            let byte_len = n_elems * 4;
             let mut i32_buf: Vec<i32> = vec![0; n_elems];
-            let status = iree_hal_device_transfer_d2h(
-                device, buf, 0,
-                i32_buf.as_mut_ptr() as *mut c_void,
-                byte_len as u64, 0, iree_timeout_t::infinite(),
-            );
-            if !iree_status_is_ok(status) {
-                iree_status_fprint(libc_stderr(), status);
-                return Err(iree_err("failed to read IREE buffer data"));
-            }
+            read_device_buffer(device, buf, 0, &mut i32_buf, "i32")?;
             (i32_buf.iter().map(|&x| x as f32).collect::<Vec<f32>>(), Dtype::I32)
         } else {
             return Err(iree_err(&format!(
@@ -399,7 +430,7 @@ pub(crate) fn iree_err(msg: &str) -> SheafError {
 
 #[cfg(test)]
 mod tests {
-    use super::{unflatten_value, value_to_buffer_view};
+    use super::{unflatten_value, upload_buffer_params, value_to_buffer_view};
     use crate::interpreter::value::{Dtype, Value};
     use crate::lowering::stablehlo::StableHLOType;
     use ndarray::{ArrayD, IxDyn};
@@ -461,6 +492,7 @@ mod tests {
             value_to_buffer_view(
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
+                upload_buffer_params("local-task"),
                 &Value::String("not a tensor".to_string()),
             )
         };
@@ -506,9 +538,67 @@ mod tests {
         };
 
         let result = unsafe {
-            value_to_buffer_view(std::ptr::null_mut(), std::ptr::null_mut(), &value)
+            value_to_buffer_view(std::ptr::null_mut(), std::ptr::null_mut(), upload_buffer_params("local-task"), &value)
         };
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn only_cuda_uploads_drop_host_visibility() {
+        use crate::runtime::iree_ffi::{
+            IREE_HAL_MEMORY_TYPE_DEVICE_LOCAL, IREE_HAL_MEMORY_TYPE_HOST_VISIBLE,
+        };
+
+        assert_eq!(upload_buffer_params("cuda").type_, IREE_HAL_MEMORY_TYPE_DEVICE_LOCAL);
+        for driver in ["metal", "vulkan", "local-task", "local-sync"] {
+            assert_eq!(
+                upload_buffer_params(driver).type_,
+                IREE_HAL_MEMORY_TYPE_DEVICE_LOCAL | IREE_HAL_MEMORY_TYPE_HOST_VISIBLE,
+                "{driver}",
+            );
+        }
+    }
+
+    /// A tensor of more than 4 GiB, written in 4 MiB chunks as safetensors
+    /// loading does. Chunk k holds k + 1 in every element, and reading back
+    /// the chunks around 2 GiB, 4 GiB and the end checks that every chunk
+    /// landed at its own offset.
+    #[test]
+    fn half_tensor_upload_handles_tensors_over_4_gib() {
+        use super::HalfTensorUpload;
+        use crate::runtime::iree_ffi::*;
+
+        const CHUNK: usize = 4 << 20;
+        let device = std::env::var("SHEAF_SIGNATURE_DEVICE").unwrap_or_else(|_| "cpu".to_string());
+        crate::core::config::init(0, Some(device), false);
+        let session = crate::runtime::iree_session::shared_session().unwrap();
+        let shape = [4480, 524288];
+        let size = shape.iter().product::<usize>() * 2;
+        let chunks = size / CHUNK;
+        assert_eq!(size % CHUNK, 0);
+
+        let mut upload = HalfTensorUpload::new(&session, &shape, Dtype::BF16).unwrap();
+        let mut bytes = vec![0u8; CHUNK];
+        for chunk in 0..chunks {
+            let bits = (chunk as u16 + 1).to_le_bytes();
+            bytes.as_chunks_mut::<2>().0.fill(bits);
+            upload.write(&bytes).unwrap();
+        }
+        let Value::DeviceBuffer(tensor) = upload.finish().unwrap() else {
+            panic!("a 16-bit upload must stay on the device");
+        };
+
+        // Windows of a few chunks, read back in pieces as large tensors are.
+        let device = session.device_handle().device;
+        let buffer = unsafe { iree_hal_buffer_view_buffer(tensor.buffer_view()) };
+        let mut read = vec![0u16; 3 * CHUNK / 2];
+        for start in [(1 << 31) - CHUNK, (1 << 32) - CHUNK, size - 3 * CHUNK] {
+            unsafe { super::read_device_buffer(device, buffer, start as u64, &mut read, "bf16") }.unwrap();
+            for (index, &value) in read.iter().enumerate() {
+                let chunk = (start + 2 * index) / CHUNK;
+                assert_eq!(value, chunk as u16 + 1, "element {index} after byte {start}");
+            }
+        }
     }
 }
