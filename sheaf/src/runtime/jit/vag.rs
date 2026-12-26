@@ -365,6 +365,7 @@ impl JitCompiler {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 let mut codegen =
                     CodeGenerator::with_function_params(registry, &param_names, &param_types);
+                codegen.enable_iree_borrow_protection();
                 codegen.set_tuple_key_layouts(tuple_key_layouts);
                 codegen.set_idx_to_key(idx_to_key);
                 for input in &all_static_inputs {

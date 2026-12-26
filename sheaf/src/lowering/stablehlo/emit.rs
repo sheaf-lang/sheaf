@@ -51,6 +51,22 @@ impl StableHLOEmitter {
         (reg, StableHLOType::Tuple(types.to_vec(), keys.clone()))
     }
 
+    pub(crate) fn preserve_borrowed_inputs(&mut self, flat_params: &[StableHLOType]) {
+        if !self.protect_iree_borrows {
+            return;
+        }
+        // IREE 3.12 can skip copy-on-write when a tied dispatch is the sole
+        // local user of an imported resource. Keep each borrowed input live
+        // through return so MaterializeCopyOnWrite inserts the protective copy.
+        // PR iree-org/iree#22844 protects a clone only after it has been inserted.
+        for (i, ty) in flat_params.iter().enumerate() {
+            self.body.push(format!(
+                "    %borrowed{i} = util.optimization_barrier %arg{i} : {}",
+                ty.to_mlir()
+            ));
+        }
+    }
+
     pub fn emit_return(&mut self, reg: &Register, ty: &StableHLOType) {
         self.body
             .push(format!("    return {} : {}", reg.to_mlir(), ty.to_mlir()));

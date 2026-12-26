@@ -1,0 +1,12 @@
+(defn increment [x] (+ x 1.0))
+(defn put [x value index] (dynamic-update-slice x value index))
+
+(def original (tensor [1 1 1 1]))
+(def left (put original (tensor [7]) (tensor [0])))
+(def right (put original (tensor [9]) (tensor [1])))
+(def reread (increment original))
+
+(guard :range [1 1] original)
+(guard :range [0 0] (- reread (tensor [2 2 2 2])))
+(guard :range [0 0] (- left (tensor [7 1 1 1])))
+(guard :range [0 0] (- right (tensor [1 9 1 1])))

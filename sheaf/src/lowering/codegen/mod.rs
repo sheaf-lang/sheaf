@@ -708,6 +708,10 @@ impl<'a> CodeGenerator<'a> {
         }
     }
 
+    pub(crate) fn enable_iree_borrow_protection(&mut self) {
+        self.emitter.protect_iree_borrows = true;
+    }
+
     pub fn emit_func_declaration(
         self,
         name: &str,
@@ -732,15 +736,16 @@ impl<'a> CodeGenerator<'a> {
         let leaves = self.emitter.collect_virtual_leaves(result_reg, &result_ty);
         let (leaf_regs, leaf_tys): (Vec<_>, Vec<_>) = leaves.into_iter().unzip();
 
-    if leaf_regs.len() == 1 {
-        self.emitter.emit_return(&leaf_regs[0], &leaf_tys[0]);
-        let body = self.emitter.body.clone();
+        self.emitter.preserve_borrowed_inputs(&flat_params);
+        if leaf_regs.len() == 1 {
+            self.emitter.emit_return(&leaf_regs[0], &leaf_tys[0]);
+            let body = self.emitter.body.clone();
             let decl = self.emitter
                 .emit_func_declaration(name, &flat_params, &leaf_tys[0], &body);
             Ok((decl, result_ty, result_layout))
-    } else {
-        self.emitter.emit_return_multi(&leaf_regs, &leaf_tys);
-        let body = self.emitter.body.clone();
+        } else {
+            self.emitter.emit_return_multi(&leaf_regs, &leaf_tys);
+            let body = self.emitter.body.clone();
             let decl = self.emitter
                 .emit_func_declaration_multi(name, &flat_params, &leaf_tys, &body);
             Ok((decl, result_ty, result_layout))
@@ -763,8 +768,9 @@ impl<'a> CodeGenerator<'a> {
                 all_tys.push(leaf_t);
             }
         }
-    self.emitter.emit_return_multi(&all_regs, &all_tys);
-    let body = self.emitter.body.clone();
+        self.emitter.preserve_borrowed_inputs(&flat_params);
+        self.emitter.emit_return_multi(&all_regs, &all_tys);
+        let body = self.emitter.body.clone();
         self.emitter
             .emit_func_declaration_multi(name, &flat_params, &all_tys, &body)
     }

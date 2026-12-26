@@ -175,6 +175,20 @@ sheaf_program_test(
 )
 
 sheaf_program_test(
+    name = "regression_jit_immutability",
+    jit_strict = True,
+    script = "jit_immutability.shf",
+    size = "small",
+)
+
+sheaf_program_test(
+    name = "regression_jit_buffer_cache",
+    jit_strict = True,
+    script = "jit_buffer_cache.shf",
+    size = "small",
+)
+
+sheaf_program_test(
     name = "regression_runtime_dtypes",
     expression = """
 (defn sixteen-bit-roundtrip [x] (reshape x (quote [1])))
@@ -207,6 +221,8 @@ test_suite(
         ":regression_clevr_training",
         ":regression_dict_results",
         ":regression_hydra",
+        ":regression_jit_buffer_cache",
+        ":regression_jit_immutability",
         ":regression_macros",
         ":regression_mlp",
         ":regression_nanogpt",

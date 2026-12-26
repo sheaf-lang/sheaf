@@ -25,6 +25,7 @@ pub use types::{Register, StableHLOType};
 pub struct StableHLOEmitter {
     counter: usize,
     pub(crate) body: Vec<String>,
+    pub(crate) protect_iree_borrows: bool,
     /// Cached mean reductions reused while emitting variance operations.
     reduce_mean_cache: HashMap<(Register, usize, bool), (Register, StableHLOType)>,
     /// Tuples remain register groups and are never materialized as MLIR operations.
@@ -41,6 +42,7 @@ impl StableHLOEmitter {
         Self {
             counter: 0,
             body: Vec::new(),
+            protect_iree_borrows: false,
             reduce_mean_cache: HashMap::new(),
             virtual_tuples: HashMap::new(),
             known_scalars: HashMap::new(),
