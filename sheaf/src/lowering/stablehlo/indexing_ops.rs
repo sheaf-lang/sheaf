@@ -325,6 +325,13 @@ impl StableHLOEmitter {
         update_ty: &StableHLOType,
         starts: &[Register],
     ) -> (Register, StableHLOType) {
+        // Leave temporaries eligible for in-place updates.
+        if matches!(input, Register::Arg(_))
+            && let Some(axis) = self.metal_single_slice_axis(input_ty, update_ty.shape())
+        {
+            let reg = self.emit_slice_select(input, input_ty, update, update_ty, axis, starts[axis]);
+            return (reg, input_ty.clone());
+        }
         let result_reg = self.fresh_register();
         let operands = std::iter::once(input.to_mlir().to_string())
             .chain(std::iter::once(update.to_mlir().to_string()))
@@ -425,12 +432,18 @@ impl StableHLOEmitter {
 
         let indices_int_ty = StableHLOType::i32_tensor(indices_shape.to_vec());
         let indices_int_reg = self.emit_convert(indices, indices_ty, &indices_int_ty);
-        // Keep index generation outside the gather's element loops.
-        let materialized_indices = self.fresh_register();
-        self.body.push(format!(
-            "    {} = stablehlo.optimization_barrier {} : {}",
-            materialized_indices.to_mlir(), indices_int_reg.to_mlir(), indices_int_ty.to_mlir(),
-        ));
+        let materialized_indices = if self.metal_indexing && indices_shape.iter().all(|&dim| dim == 1) {
+            // Let Metal fuse a single index into the gather instead of launching a separate kernel.
+            indices_int_reg
+        } else {
+            // Keep index generation outside the gather's element loops for larger index tensors.
+            let reg = self.fresh_register();
+            self.body.push(format!(
+                "    {} = stablehlo.optimization_barrier {} : {}",
+                reg.to_mlir(), indices_int_reg.to_mlir(), indices_int_ty.to_mlir(),
+            ));
+            reg
+        };
 
         let mut reshaped_shape: Vec<i64> = indices_shape.to_vec();
         reshaped_shape.push(1);
@@ -571,4 +584,64 @@ pub(super) fn format_slice_dims(starts: &[i64], limits: &[i64], strides: &[i64])
         .map(|((s, l), st)| format!("{}:{}:{}", s, l, st))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::dtype::ElementType;
+
+    #[test]
+    fn metal_update_selects_only_single_axis_slices_of_arguments() {
+        let starts = [Register::arg(2), Register::arg(3)];
+        for (metal, input, dtype, shape, select) in [
+            (true, Register::arg(0), ElementType::F16, [4, 1], true),
+            (true, Register::arg(0), ElementType::F32, [1, 8], true),
+            (false, Register::arg(0), ElementType::F32, [1, 8], false),
+            (true, Register::new(0), ElementType::F32, [1, 8], false),
+            (true, Register::arg(0), ElementType::F32, [1, 1], false),
+            (true, Register::arg(0), ElementType::F32, [2, 8], false),
+            (true, Register::arg(0), ElementType::F32, [0, 8], false),
+            (true, Register::arg(0), ElementType::F32, [4, 8], false),
+            (true, Register::arg(0), ElementType::BF16, [1, 8], false),
+        ] {
+            let mut emitter = StableHLOEmitter::new();
+            emitter.metal_indexing = metal;
+            let input_ty = StableHLOType::tensor(vec![4, 8], dtype);
+            let update_ty = StableHLOType::tensor(shape.to_vec(), dtype);
+            let (_, result_ty) = emitter.emit_dynamic_update_slice(
+                &input, &input_ty, &Register::arg(1), &update_ty, &starts,
+            );
+            let body = emitter.body.join("\n");
+            assert_eq!(result_ty, input_ty);
+            assert_eq!(body.contains("stablehlo.select"), select, "{body}");
+            assert_eq!(body.contains("stablehlo.dynamic_update_slice"), !select, "{body}");
+            if select {
+                let axis = usize::from(shape[0] == 4);
+                assert!(body.contains("stablehlo.clamp"), "{body}");
+                assert!(body.contains(&format!("dims = [{axis}]")), "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn metal_gather_only_fuses_single_element_indices() {
+        let data = StableHLOType::f32_tensor(vec![16, 8]);
+        for (metal, shape, barrier) in [
+            (true, vec![1, 1], false),
+            (true, vec![1, 2], true),
+            (true, vec![0], true),
+            (false, vec![1, 1], true),
+        ] {
+            let mut emitter = StableHLOEmitter::new();
+            emitter.metal_indexing = metal;
+            emitter.emit_gather_axis0(
+                &Register::arg(0), &data,
+                &Register::arg(1), &StableHLOType::f32_tensor(shape),
+            );
+            let body = emitter.body.join("\n");
+            assert!(body.contains("stablehlo.gather"), "{body}");
+            assert_eq!(body.contains("optimization_barrier"), barrier, "{body}");
+        }
+    }
 }

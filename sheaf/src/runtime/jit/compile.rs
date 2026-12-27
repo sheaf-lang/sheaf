@@ -371,6 +371,9 @@ impl JitCompiler {
                 &signature.param_types,
             );
             codegen.enable_iree_borrow_protection();
+            if self.target_backend == "metal-spirv" {
+                codegen.enable_metal_indexing();
+            }
             codegen.set_tuple_key_layouts(metadata.tuple_key_layouts);
             codegen.set_idx_to_key(metadata.idx_to_key);
             let layouts = args.iter()

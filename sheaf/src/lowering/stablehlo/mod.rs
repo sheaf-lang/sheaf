@@ -9,6 +9,7 @@ mod constants;
 mod dot_ops;
 mod emit;
 mod indexing_ops;
+mod metal_indexing;
 mod operations;
 mod random_ops;
 mod reduce_ops;
@@ -26,6 +27,7 @@ pub struct StableHLOEmitter {
     counter: usize,
     pub(crate) body: Vec<String>,
     pub(crate) protect_iree_borrows: bool,
+    pub(crate) metal_indexing: bool,
     /// Cached mean reductions reused while emitting variance operations.
     reduce_mean_cache: HashMap<(Register, usize, bool), (Register, StableHLOType)>,
     /// Tuples remain register groups and are never materialized as MLIR operations.
@@ -43,6 +45,7 @@ impl StableHLOEmitter {
             counter: 0,
             body: Vec::new(),
             protect_iree_borrows: false,
+            metal_indexing: false,
             reduce_mean_cache: HashMap::new(),
             virtual_tuples: HashMap::new(),
             known_scalars: HashMap::new(),

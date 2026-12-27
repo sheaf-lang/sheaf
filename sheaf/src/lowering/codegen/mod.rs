@@ -712,6 +712,10 @@ impl<'a> CodeGenerator<'a> {
         self.emitter.protect_iree_borrows = true;
     }
 
+    pub(crate) fn enable_metal_indexing(&mut self) {
+        self.emitter.metal_indexing = true;
+    }
+
     pub fn emit_func_declaration(
         self,
         name: &str,

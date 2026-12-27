@@ -46,7 +46,7 @@ _sheaf_program_test = rule(
     },
 )
 
-def sheaf_program_test(name, expression = None, data = [], device = "cpu", jit_strict = False, script = None, **kwargs):
+def sheaf_program_test(name, expression = None, data = [], device = "cpu", jit_strict = False, script = None, tags_extra = [], **kwargs):
     if (expression == None) == (script == None):
         fail("Specify either expression or script")
     source = [native.package_name() + "/" + script] if script else ["-c", expression]
@@ -54,7 +54,7 @@ def sheaf_program_test(name, expression = None, data = [], device = "cpu", jit_s
         name = name,
         args = (["--jit-strict"] if jit_strict else []) + ["--device", device] + source,
         data = [script or "regressions.shf"] + data,
-        tags = [device],
+        tags = [device] + tags_extra,
         **kwargs
     )
 

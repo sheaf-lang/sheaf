@@ -189,6 +189,15 @@ sheaf_program_test(
 )
 
 sheaf_program_test(
+    name = "regression_single_axis_indexing_metal",
+    device = "metal",
+    jit_strict = True,
+    script = "jit_metal_indexing.shf",
+    size = "small",
+    tags_extra = ["manual"],
+)
+
+sheaf_program_test(
     name = "regression_runtime_dtypes",
     expression = """
 (defn sixteen-bit-roundtrip [x] (reshape x (quote [1])))

@@ -358,6 +358,7 @@ impl JitCompiler {
         }
         let backend = self.target_backend.clone();
         let codegen_result = {
+            let metal_indexing = backend == "metal-spirv";
             let param_names = all_param_names.clone();
             let param_types = sig.param_types.clone();
             let body_clone = body.clone();
@@ -366,6 +367,9 @@ impl JitCompiler {
                 let mut codegen =
                     CodeGenerator::with_function_params(registry, &param_names, &param_types);
                 codegen.enable_iree_borrow_protection();
+                if metal_indexing {
+                    codegen.enable_metal_indexing();
+                }
                 codegen.set_tuple_key_layouts(tuple_key_layouts);
                 codegen.set_idx_to_key(idx_to_key);
                 for input in &all_static_inputs {
