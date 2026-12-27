@@ -1,0 +1,12 @@
+;; x @ w^T, w is [out, in]
+(defn project [x w]
+  (cast-like (@ (cast-like x w) (transpose w)) x))
+
+;; Replaces the current (rms-norm x p axis), which nobody calls. Pass 1.0
+;; for no learned scale.
+(defn rms-norm [x scale]
+  (* (/ x (sqrt (+ (mean (* x x) :axis -1 :keepdims true) 1e-6)))
+     scale))
+
+(defn softcap [x cap]
+  (* cap (tanh (/ x cap))))

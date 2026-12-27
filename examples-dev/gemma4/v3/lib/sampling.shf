@@ -1,0 +1,17 @@
+;; A sampler: (logits key) => {:token :key}. greedy ignores the key.
+
+(defn greedy [logits key]
+  {:token (argmax logits) :key key})
+
+(defn temperature [t]
+  (fn [logits key]
+    (let [[key sub] (random-split key)
+          probs (softmax (/ logits t) :axis -1)]
+      {:token (choice sub (len probs) :p probs) :key key})))
+
+(defn top-k [k t]
+  (fn [logits key]
+    (let [[key sub] (random-split key)
+          [values ids] (top_k logits k)
+          probs (softmax (/ values t) :axis -1)]
+      {:token (get ids (choice sub k :p probs)) :key key})))

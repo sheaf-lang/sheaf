@@ -1,0 +1,137 @@
+;; Gemma 4 decoder.
+;; `model` comes from architecture.shf, `params` from checkpoint.shf
+
+;; Shapes: T tokens, S cached keys, W width, L layers, P per-layer input width,
+;; G K/V heads, D head dim
+
+(use architecture)
+
+;; Per-layer inputs: table lookup + projected token embedding. Use one slice per layer
+;; ids [T] -> {:hidden [T W] :layer-inputs [L T P]}
+(defn embed [model {:keys [tokens per-layer projection norm]} ids]
+  (let [{:keys [width layer-input-width]} model
+        grid [(len ids) -1 layer-input-width]
+        x (* (cast (get tokens ids) :f32) (sqrt width))
+        lookup (* (reshape (cast (get per-layer ids) :f32) grid)
+                  (sqrt layer-input-width))
+        projected (-> x
+                      (project projection)
+                      (/ (sqrt width))
+                      (reshape grid)
+                      (rms-norm norm))]
+    {:hidden x
+     :layer-inputs (transpose (/ (+ projected lookup) (sqrt 2.0)) [1 0 2])}))
+
+
+(defn context [model kind positions]
+  (let [{:keys [head-dim window rope-theta rope-fraction]}
+        (get-in model [:attention kind])]
+    {:positions positions
+     :window window
+     :heads (get model :heads)
+     :kv-heads (get model :kv-heads)
+     :frequencies (rope-frequencies head-dim rope-theta rope-fraction)}))
+
+
+;; z [T W] -> :k and :v [T G D], :pos [T]
+(defn keys-values [z {:keys [key key-norm value]}
+                   {:keys [kv-heads positions frequencies]}]
+  {:k (-> z
+          (project key)
+          (split-heads kv-heads)
+          (rms-norm key-norm)
+          (rope positions frequencies))
+   :v (-> z
+          (project value)
+          (split-heads kv-heads)
+          (rms-norm 1.0))
+   :pos positions})
+
+
+;; x and z [T W], kv :k and :v [S G D] -> [T W]
+(defn attend [x z {:keys [query query-norm output post]} kv
+              {:keys [heads positions frequencies window]}]
+  (let [q (-> z
+              (project query)
+              (split-heads heads)
+              (rms-norm query-norm)
+              (rope positions frequencies))
+        mask (causal-mask positions (get kv :pos) window)]
+    ;; q and k are already normalized, so the scale is 1.0
+    (+ x (-> (attention q (get kv :k) (get kv :v) mask 1.0)
+             (merge-heads)
+             (project output)
+             (rms-norm post)))))
+
+
+(defn feed-forward [x {:keys [input gate up down post]}]
+  (let [z (rms-norm x input)
+        gated (* (gelu (project z gate)) (project z up))]
+    (+ x (-> gated
+             (project down)
+             (rms-norm post)))))
+
+
+;; x [T W], input [T P] -> [T W]
+(defn add-layer-input [x {:keys [gate projection post scale]} input]
+  (let [delta (-> (* (gelu (project x gate)) input)
+                  (project projection)
+                  (rms-norm post))]
+    (* (+ x delta) scale)))
+
+
+(defn logits [model {:keys [embedding final-norm]} hidden]
+  (-> hidden
+      (rms-norm final-norm)
+      (project (get embedding :tokens))
+      (softcap (get model :softcap))))
+
+
+;; Use `window` slots for local layers and `capacity` for global layers
+(defn empty-cache [model capacity]
+  {:position 0.0
+   :layers (map (fn [{:keys [kind]}]
+                  (let [{:keys [head-dim window]} (get-in model [:attention kind])]
+                    (kv-cache (or window capacity) (get model :kv-heads) head-dim)))
+                (owners model))})
+
+
+;; Define a Gemma layer
+;; For each owner, the K/V seen in this call (:visible) and the cache to keep (:kept).
+(defn layer-step [env state layer]
+  (let [{:keys [model params cache positions layer-inputs]} env
+        {:keys [hidden visible kept]} state
+        {:keys [index kind kv-source]} layer
+        {:keys [input-norm attention kv mlp layer-input]} (nth params index)
+        ctx (context model kind positions)
+        z (rms-norm hidden input-norm)
+        ;; Owners add the new K/V to their cache
+        kv-state (if (= index kv-source)
+                   (let [extended (kv-extend (nth cache index) (keys-values z kv ctx))]
+                     {:visible (append visible (get extended :visible))
+                      :kept (append kept (get extended :kept))})
+                   {:visible visible :kept kept})
+        ;; Owners come first
+        seen (nth (get kv-state :visible) kv-source)]
+    (assoc kv-state :hidden (-> hidden
+                                (attend z attention seen ctx)
+                                (feed-forward mlp)
+                                (add-layer-input layer-input (get layer-inputs index))))))
+
+
+;; Runs `tokens` from where `cache` left off.
+(defn forward [model params tokens cache]
+  (let [start (get cache :position)
+        positions (+ start (float (arange (len tokens))))
+        {:keys [hidden layer-inputs]} (embed model (get params :embedding) tokens)
+        ;; Same for every layer of this call.
+        env {:model model
+             :params (get params :layers)
+             :cache (get cache :layers)
+             :positions positions
+             :layer-inputs layer-inputs}
+        out (reduce (fn [state layer] (layer-step env state layer))
+                    {:hidden hidden :visible [] :kept []}
+                    (get model :layers))]
+    {:logits (logits model params (get out :hidden))
+     :cache {:position (+ start (len tokens)) :layers (get out :kept)}}))

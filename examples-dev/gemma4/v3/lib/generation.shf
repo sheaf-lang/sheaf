@@ -1,0 +1,19 @@
+(defn generate [forward params prompt {:keys [cache sampler max-tokens eos key]}]
+  (let [start {:out (forward params (tensor prompt) cache)
+               :key key
+               :tokens []
+               :done false}
+        end (while (not (get s :done)) [s start]
+              (let [{:keys [out key tokens]} s
+                    picked (sampler (last (get out :logits)) key)
+                    token (get picked :token)
+                    tokens (append tokens token)
+                    stop? (> (len (filter (fn [id] (= id token)) eos)) 0)
+                    done (or stop? (= (len tokens) max-tokens))]
+                {:out (if done out (forward params (tensor [token]) (get out :cache)))
+                 :key (get picked :key)
+                 :tokens tokens
+                 :done done}))]
+    {:tokens (get end :tokens)
+     :cache (get-in end [:out :cache])
+     :key (get end :key)}))

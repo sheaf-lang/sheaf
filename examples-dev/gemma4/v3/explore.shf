@@ -1,0 +1,22 @@
+;; Architecture and params are plain data and user-editable
+
+(use checkpoint)
+(use model)
+
+(def config (get (io "load" "config.json") :text_config))
+(def gemma (architecture config))
+(def checkpoint (io "load" "model.safetensors" :dtype :f16))
+
+;; Display the entire layer stack as plain data, fuck yeah Lisp :-)
+(print (get gemma :layers))
+
+;; Scaled-down PoC with first 5 layers only
+(def miniature (update gemma :layers (fn [layers] (take 5 layers))))
+
+;; Share K/V from layer 10 instead of 15 (less cache memory)
+(def frugal (update gemma :layers (fn [layers] (share-kv layers 10))))
+(print (len (owners frugal)) "caches instead of" (len (owners gemma)))
+
+;; Matmuls run in the weight dtype, so this is all it takes for f32
+(def params-f32
+  (tree-map (fn [w] (cast w :f32)) (text-params gemma checkpoint)))

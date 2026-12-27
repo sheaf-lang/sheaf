@@ -1,0 +1,25 @@
+;; sheaf generate.shf "Why is the sky blue?"
+
+(use checkpoint)
+(use model)
+
+(def config (get (io "load" "config.json") :text_config))
+(def gemma (architecture config))
+(def params (text-params gemma (io "load" "model.safetensors" :dtype :f16)))
+
+(def tokenizer (load-tokenizer "tokenizer.json"))
+(def prompt (encode tokenizer (first (args)) :special-tokens true))
+
+(def capacity 128)
+(def max-tokens 16)
+(guard :range [1 capacity] (tensor [(+ (len prompt) max-tokens)]))
+
+(def result
+  (generate (partial forward gemma) params prompt
+            {:cache (empty-cache gemma capacity)
+             :sampler greedy
+             :max-tokens max-tokens
+             ;; Instruct models stop on <eos> (1) and <end_of_turn> (106)
+             :eos (get (io "load" "generation_config.json") :eos_token_id)}))
+
+(print (decode tokenizer (get result :tokens) :skip-special-tokens true))

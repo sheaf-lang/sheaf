@@ -1,0 +1,64 @@
+;; Attention helpers. Shapes are [T, ...], no batch axis.
+
+(defn split-heads [x heads]
+  (reshape x [(len x) heads -1]))
+
+(defn merge-heads [x]
+  (reshape x [(len x) -1]))
+
+(defn rope-frequencies [dim theta fraction]
+  (let [pairs (// dim 2)
+        rotated (int (* fraction pairs))
+        freqs (exp (* (float (arange rotated)) (/ (- (log theta)) pairs)))]
+    (if (< rotated pairs)
+      (concat freqs (zeros [(- pairs rotated)]))
+      freqs)))
+
+(defn rope [x positions frequencies]
+  (let [angles (reshape (* (reshape positions [-1 1]) frequencies)
+                        [(len x) 1 -1])
+        s (sin angles)
+        c (cos angles)
+        half (// (last (shape x)) 2)
+        a (slice x 0 half :axis -1)
+        b (slice x half (* 2 half) :axis -1)]
+    (concat (- (* a c) (* b s)) (+ (* b c) (* a s)) :axis -1)))
+
+;; p sees k if the slot is filled (k >= 0), k <= p, and p - k < window
+;; when there is one
+(defn causal-mask [query-positions key-positions window]
+  (let [p (reshape query-positions [-1 1])
+        k (reshape key-positions [1 -1])
+        causal (where (>= k 0.0) (<= k p) false)]
+    (if window
+      (where causal (< (- p k) window) false)
+      causal)))
+
+;; q: [T, H, D], k/v: [S, G, D], mask: [T, S]. H/G query heads per K/V head.
+(defn attention [q k v mask scale]
+  (let [[T H D] (shape q)
+        G (get (shape k) 1)
+        grouped (reshape q [T G (// H G) D])
+        scores (* (einsum "tgnd,sgd->gnts" grouped k) scale)
+        weights (softmax (where mask scores -1e9) :axis -1)]
+    (reshape (einsum "gnts,sgd->tgnd" weights v) [T H D])))
+
+;; `size` slots. :pos is the position in each slot, -1 if empty.
+(defn kv-cache [size heads dim]
+  {:k (zeros [size heads dim])
+   :v (zeros [size heads dim])
+   :pos (- (zeros [size]) 1.0)})
+
+;; :visible  old slots + all fresh rows, for this call
+;; :kept     updated ring, for the next call
+;; Position p goes to slot p mod size. Slot order doesn't matter, masks
+;; use :pos.
+(defn kv-extend [cache fresh]
+  (let [size (len (get cache :pos))
+        T (len (get fresh :pos))
+        recent (if (> T size)
+                 (tree-map (fn [t] (slice t (- T size) T)) fresh)
+                 fresh)
+        slots (mod (get recent :pos) size)]
+    {:visible (tree-map (fn [old new] (concat old new :axis 0)) cache fresh)
+     :kept (tree-map (fn [old new] (scatter-rows old slots new)) cache recent)}))

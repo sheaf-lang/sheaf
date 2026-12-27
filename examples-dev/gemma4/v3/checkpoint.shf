@@ -1,0 +1,44 @@
+;; Define the HF checkpoint to the param tree of model.shf
+;; Leaves are checkpoint paths
+
+(def embedding-names
+  {:tokens     [:embed_tokens :weight]
+   :per-layer  [:embed_tokens_per_layer :weight]
+   :projection [:per_layer_model_projection :weight]
+   :norm       [:per_layer_projection_norm :weight]})
+
+(def layer-names
+  {:input-norm  [:input_layernorm :weight]
+   :attention   {:query      [:self_attn :q_proj :weight]
+                 :query-norm [:self_attn :q_norm :weight]
+                 :output     [:self_attn :o_proj :weight]
+                 :post       [:post_attention_layernorm :weight]}
+   :kv          {:key        [:self_attn :k_proj :weight]
+                 :key-norm   [:self_attn :k_norm :weight]
+                 :value      [:self_attn :v_proj :weight]}
+   :mlp         {:input      [:pre_feedforward_layernorm :weight]
+                 :gate       [:mlp :gate_proj :weight]
+                 :up         [:mlp :up_proj :weight]
+                 :down       [:mlp :down_proj :weight]
+                 :post       [:post_feedforward_layernorm :weight]}
+   :layer-input {:gate       [:per_layer_input_gate :weight]
+                 :projection [:per_layer_projection :weight]
+                 :post       [:post_per_layer_input_norm :weight]
+                 :scale      [:layer_scalar]}})
+
+;; 1D weights (norms, layer scalars) go to f32. Matrices keep their dtype.
+(defn f32-vectors [params]
+  (tree-map (fn [w] (if (= (ndim w) 1) (cast w :f32) w)) params))
+
+;; Layers on a shared cache have no K/V weights.
+(defn text-params [model checkpoint]
+  (let [hf (get-in checkpoint [:model :language_model])
+        layer (fn [{:keys [index kv-source]}]
+                (select-paths (nth (get hf :layers) index)
+                              (if (= index kv-source)
+                                layer-names
+                                (dissoc layer-names :kv))))]
+    (f32-vectors
+     {:embedding  (select-paths hf embedding-names)
+      :layers     (map layer (get model :layers))
+      :final-norm (get-in hf [:norm :weight])})))

@@ -1,0 +1,55 @@
+;; HF `text_config` to native model description
+
+(defn attention-kind [layer-type]
+  (if (= layer-type "full_attention") :global :local))
+
+;; Share KV cache as only the first `owners` layers compute K/V.
+;; Later layers reuse the last owner of the same kind.
+(defn share-kv [layers owners]
+  (let [own (take owners layers)
+        source (fn [kind]
+                 (get (last (filter (fn [l] (= (get l :kind) kind)) own)) :index))]
+    (map (fn [layer]
+           (let [{:keys [index kind]} layer]
+             (assoc layer :kv-source (if (< index owners) index (source kind)))))
+         layers)))
+
+;; Fail early on configs this decoder doesn't handle yet
+(defn check-supported [config]
+  (let [{:keys [attention_k_eq_v enable_moe_block
+                num_key_value_heads num_global_key_value_heads]} config]
+    (cond
+      attention_k_eq_v (error "attention_k_eq_v is not supported")
+      enable_moe_block (error "MoE layers are not supported")
+      (and num_global_key_value_heads
+           (not (= num_global_key_value_heads num_key_value_heads)))
+      (error "a separate KV head count for global layers is not supported")
+      :else config)))
+
+(defn architecture [config]
+  (let [{:keys [hidden_size hidden_size_per_layer_input
+                num_attention_heads num_key_value_heads
+                head_dim global_head_dim sliding_window
+                layer_types num_hidden_layers num_kv_shared_layers
+                rope_parameters final_logit_softcapping]} (check-supported config)
+        {:keys [sliding_attention full_attention]} rope_parameters
+        layers (map (fn [i] {:index i :kind (attention-kind (nth layer_types i))})
+                    (range num_hidden_layers))]
+    {:width hidden_size
+     :layer-input-width hidden_size_per_layer_input
+     :heads num_attention_heads
+     :kv-heads num_key_value_heads
+     :softcap final_logit_softcapping
+     :attention {:local  {:head-dim head_dim
+                          :window sliding_window
+                          :rope-theta (get sliding_attention :rope_theta)
+                          :rope-fraction 1.0}
+                 :global {:head-dim global_head_dim
+                          :window nil
+                          :rope-theta (get full_attention :rope_theta)
+                          :rope-fraction (get full_attention :partial_rotary_factor)}}
+     :layers (share-kv layers (- num_hidden_layers num_kv_shared_layers))}))
+
+(defn owners [model]
+  (filter (fn [{:keys [index kv-source]}] (= index kv-source))
+          (get model :layers)))
