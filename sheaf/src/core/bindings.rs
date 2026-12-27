@@ -203,6 +203,28 @@ impl FreshBindings {
         self.reserved.insert(name.to_string());
     }
 
+    /// Reserve every source symbol before generating names for a source-level transform.
+    pub fn reserve_source(&mut self, expr: &crate::core::ast::SheafValue) {
+        use crate::core::ast::SheafValue;
+        match expr {
+            SheafValue::Symbol(name, _) => self.reserve_name(name),
+            SheafValue::List(items, _) | SheafValue::Vector(items, _) => {
+                for item in items { self.reserve_source(item); }
+            }
+            SheafValue::Dict(items, _) => {
+                for (key, value) in items {
+                    self.reserve_source(key);
+                    self.reserve_source(value);
+                }
+            }
+            SheafValue::Quote(value, _) | SheafValue::Quasiquote(value, _)
+            | SheafValue::Unquote(value, _) | SheafValue::UnquoteSplicing(value, _) => {
+                self.reserve_source(value);
+            }
+            _ => {}
+        }
+    }
+
     pub fn fresh_name(&mut self, name: &str) -> String {
         loop {
             let fresh = format!("__lexical_{}_{}", self.next, name);

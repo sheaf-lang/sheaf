@@ -4,10 +4,131 @@
 //! Binding special forms: defn, let, fn
 
 use crate::core::ast::SheafValue;
+use crate::core::bindings::FreshBindings;
 use crate::core::expr::{BindingPattern, CompiledExpr, CompilerContext, FunctionDef};
 use crate::core::error::{SheafError, SheafResult, SourceLocation};
 use crate::core::macro_engine::MacroDef;
 use crate::forms::base::{SpecialForm, check_min_arity, expect_symbol, expect_vector};
+
+fn destructuring_keys(pattern: &SheafValue) -> Option<SheafResult<Vec<String>>> {
+    let SheafValue::Dict(entries, loc) = pattern else { return None };
+    if entries.len() != 1 { return Some(Err(SheafError::Compile {
+        message: "dictionary destructuring supports only {:keys [...]}".to_string(),
+        location: loc.clone(),
+    })); }
+    let (key, value) = &entries[0];
+    if !matches!(key, SheafValue::Keyword(name, _) if name == "keys") {
+        return Some(Err(SheafError::Compile {
+            message: "dictionary destructuring supports only :keys".to_string(),
+            location: key.location().clone(),
+        }));
+    }
+    let SheafValue::Vector(names, names_loc) = value else { return Some(Err(SheafError::Compile {
+        message: "{:keys ...} requires a vector of symbols".to_string(),
+        location: value.location().clone(),
+    })) };
+    let mut result = Vec::with_capacity(names.len());
+    for name in names {
+        match name {
+            SheafValue::Symbol(name, _) => result.push(name.clone()),
+            other => return Some(Err(SheafError::Compile {
+                message: format!("entries in {{:keys [...]}} must be symbols, got {}", other),
+                location: names_loc.clone(),
+            })),
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    if let Some(duplicate) = result.iter().find(|name| !seen.insert((*name).clone())) {
+        return Some(Err(SheafError::Compile {
+            message: format!("duplicate name '{}' in dictionary destructuring", duplicate),
+            location: names_loc.clone(),
+        }));
+    }
+    Some(Ok(result))
+}
+
+fn validate_dictionary_parameter_collisions(
+    params: &[String],
+    dictionary_params: &[(String, Vec<String>, SourceLocation)],
+    location: &SourceLocation,
+) -> SheafResult<()> {
+    let dictionary_temps: std::collections::HashSet<&str> = dictionary_params
+        .iter()
+        .map(|(temp, _, _)| temp.as_str())
+        .collect();
+    let mut dictionary_names = std::collections::HashSet::new();
+    for (_, names, pattern_loc) in dictionary_params {
+        for name in names {
+            if !dictionary_names.insert(name.as_str()) {
+                return Err(SheafError::Compile {
+                    message: format!("duplicate function parameter name '{}'", name),
+                    location: pattern_loc.clone(),
+                });
+            }
+        }
+    }
+    for param in params {
+        if !dictionary_temps.contains(param.as_str())
+            && dictionary_names.contains(param.as_str())
+        {
+            return Err(SheafError::Compile {
+                message: format!("duplicate function parameter name '{}'", param),
+                location: location.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn fresh_bindings(compiler: &CompilerContext, source: &[SheafValue]) -> FreshBindings {
+    let mut fresh = FreshBindings::default();
+    for expr in source { fresh.reserve_source(expr); }
+    for name in compiler.local_vars.keys()
+        .chain(compiler.global_names.iter())
+        .chain(compiler.registry.keys())
+        .chain(compiler.env.keys()) {
+        fresh.reserve_name(name);
+    }
+    fresh
+}
+
+fn fresh_dictionary_name(
+    fresh: &mut Option<FreshBindings>,
+    compiler: &CompilerContext,
+    source: &[SheafValue],
+) -> String {
+    fresh.get_or_insert_with(|| fresh_bindings(compiler, source)).fresh_name("dictionary")
+}
+
+fn keyword_get(value: SheafValue, name: &str, loc: &SourceLocation) -> SheafValue {
+    SheafValue::List(vec![
+        SheafValue::Symbol("get".to_string(), loc.clone()),
+        value,
+        SheafValue::Keyword(name.to_string(), loc.clone()),
+    ], loc.clone())
+}
+
+fn wrap_dictionary_params(
+    body: SheafValue,
+    params: &[(String, Vec<String>, SourceLocation)],
+    loc: &SourceLocation,
+) -> SheafValue {
+    if params.is_empty() { return body; }
+    let mut bindings = Vec::new();
+    for (temp, names, pattern_loc) in params {
+        for name in names {
+            bindings.push(SheafValue::Symbol(name.clone(), pattern_loc.clone()));
+            bindings.push(keyword_get(
+                SheafValue::Symbol(temp.clone(), pattern_loc.clone()), name, pattern_loc,
+            ));
+        }
+    }
+    SheafValue::List(vec![
+        SheafValue::Symbol("let".to_string(), loc.clone()),
+        SheafValue::Vector(bindings, loc.clone()),
+        body,
+    ], loc.clone())
+}
 
 // AST-only helper errors must not hide invalid forms later in the body.
 fn validate_function_body(expr: &SheafValue) -> SheafResult<()> {
@@ -88,12 +209,20 @@ impl SpecialForm for DefnForm {
         let mut params: Vec<String> = Vec::new();
         let mut type_annotations: Vec<(String, String)> = Vec::new(); // (param, type_name)
         let mut shape_annotations: Vec<(String, Vec<i64>)> = Vec::new(); // (param, shape)
+        let mut dict_params: Vec<(String, Vec<String>, SourceLocation)> = Vec::new();
+        let mut fresh = None;
 
         for p in params_vec {
             match p {
                 // Simple symbol param: x
                 SheafValue::Symbol(s, _) => {
                     params.push(s.clone());
+                }
+                SheafValue::Dict(_, inner_loc) => {
+                    let names = destructuring_keys(p).expect("dictionary parameter")?;
+                    let temp = fresh_dictionary_name(&mut fresh, compiler, args);
+                    params.push(temp.clone());
+                    dict_params.push((temp, names, inner_loc.clone()));
                 }
                 // Typed or shape-annotated param: a list
                 SheafValue::List(elems, inner_loc) => {
@@ -168,6 +297,12 @@ impl SpecialForm for DefnForm {
             }
         }
 
+        validate_dictionary_parameter_collisions(
+            &params,
+            &dict_params,
+            args[1].location(),
+        )?;
+
         // Body is everything after [params], with optional :jit skip.
         // Multiple body forms get an implicit (do ...) wrapper.
         let body_start = if let SheafValue::Keyword(k, _) = &args[2] {
@@ -181,7 +316,7 @@ impl SpecialForm for DefnForm {
             2
         };
 
-        let body_ast = if args.len() - body_start == 1 {
+        let mut body_ast = if args.len() - body_start == 1 {
             args[body_start].clone()
         } else {
             // Multiple body forms -> implicit do
@@ -189,6 +324,7 @@ impl SpecialForm for DefnForm {
             do_forms.extend(args[body_start..].iter().cloned());
             SheafValue::List(do_forms, loc.clone())
         };
+        body_ast = wrap_dictionary_params(body_ast, &dict_params, loc);
 
         // Add parameters to local scope temporarily as Symbol placeholders so
         // they resolve to CompiledExpr::Symbol nodes (not the body itself,
@@ -406,6 +542,7 @@ impl SpecialForm for LetForm {
         let saved_locals = compiler.local_vars.clone();
 
         // Process bindings in pairs
+        let mut fresh = None;
         let mut compiled_bindings = Vec::new();
         for i in (0..bindings_vec.len()).step_by(2) {
             let pattern = &bindings_vec[i];
@@ -417,6 +554,87 @@ impl SpecialForm for LetForm {
                 SheafValue::Symbol(name, _) => {
                     compiler.local_vars.insert(name.clone(), value.clone());
                     compiled_bindings.push((BindingPattern::Simple(name.clone()), compiled_value));
+                }
+                // Dictionary destructuring: [{:keys [a b]} expr]
+                SheafValue::Dict(_, inner_loc) => {
+                    let names = destructuring_keys(pattern).expect("dictionary binding pattern")?;
+                    let temp = fresh_dictionary_name(&mut fresh, compiler, args);
+                    compiler.local_vars.insert(
+                        temp.clone(), SheafValue::Symbol(temp.clone(), inner_loc.clone()),
+                    );
+                    compiled_bindings.push((BindingPattern::Simple(temp.clone()), compiled_value));
+                    for name in names {
+                        compiler.local_vars.insert(
+                            name.clone(), SheafValue::Symbol(name.clone(), inner_loc.clone()),
+                        );
+                        let key = keyword_get(
+                            SheafValue::Symbol(temp.clone(), inner_loc.clone()),
+                            &name,
+                            inner_loc,
+                        );
+                        let extracted = compiler.compile(&key)?;
+                        compiled_bindings.push((BindingPattern::Simple(name), extracted));
+                    }
+                }
+                // Mixed vector and dictionary destructuring: [[{:keys [a]} b] expr]
+                SheafValue::Vector(names, inner_loc)
+                    if names.iter().any(|name| matches!(name, SheafValue::Dict(_, _))) =>
+                {
+                    let mut slots = Vec::with_capacity(names.len());
+                    let mut dict_slots = Vec::new();
+                    let mut bound_names = std::collections::HashSet::new();
+                    for name in names {
+                        match name {
+                            SheafValue::Symbol(name, _) => {
+                                if !bound_names.insert(name.clone()) {
+                                    return Err(SheafError::Compile {
+                                        message: format!("duplicate name '{}' in destructuring pattern", name),
+                                        location: inner_loc.clone(),
+                                    });
+                                }
+                                slots.push(name.clone());
+                                compiler.local_vars.insert(
+                                    name.clone(), SheafValue::Symbol(name.clone(), inner_loc.clone()),
+                                );
+                            }
+                            SheafValue::Dict(_, pattern_loc) => {
+                                let keys = destructuring_keys(name).expect("dictionary vector pattern")?;
+                                let temp = fresh_dictionary_name(&mut fresh, compiler, args);
+                                slots.push(temp.clone());
+                                compiler.local_vars.insert(
+                                    temp.clone(), SheafValue::Symbol(temp.clone(), pattern_loc.clone()),
+                                );
+                                dict_slots.push((temp, keys, pattern_loc.clone()));
+                            }
+                            other => return Err(SheafError::Compile {
+                                message: format!("vector destructuring entries must be symbols or {{:keys [...]}} patterns, got {}", other),
+                                location: other.location().clone(),
+                            }),
+                        }
+                    }
+                    compiled_bindings.push((BindingPattern::Destructure(
+                        slots.iter().cloned().map(BindingPattern::Simple).collect(),
+                    ), compiled_value));
+                    for (temp, keys, pattern_loc) in dict_slots {
+                        for name in keys {
+                            if !bound_names.insert(name.clone()) {
+                                return Err(SheafError::Compile {
+                                    message: format!("duplicate name '{}' in destructuring pattern", name),
+                                    location: pattern_loc.clone(),
+                                });
+                            }
+                            compiler.local_vars.insert(
+                                name.clone(), SheafValue::Symbol(name.clone(), pattern_loc.clone()),
+                            );
+                            compiled_bindings.push((
+                                BindingPattern::Simple(name.clone()),
+                                compiler.compile(&keyword_get(
+                                    SheafValue::Symbol(temp.clone(), pattern_loc.clone()),
+                                    &name, &pattern_loc,
+                                ))?,
+                            ));
+                        }
+                    }
                 }
                 // Vector destructuring: [[a b] expr]
                 SheafValue::Vector(names, inner_loc) => {
@@ -546,17 +764,38 @@ impl SpecialForm for FnForm {
         check_min_arity("fn", args, 2, loc)?;
 
         let params_vec = expect_vector(&args[0], "fn parameters", loc)?;
-        let param_names: Vec<String> = params_vec
-            .iter()
-            .map(|p| {
-                p.as_symbol()
-                    .map(|s| s.to_string())
-                    .ok_or_else(|| SheafError::Compile {
-                        message: format!("fn: parameter must be a symbol, got {}", p),
-                        location: loc.clone(),
-                    })
-            })
-            .collect::<SheafResult<_>>()?;
+        let mut param_names = Vec::new();
+        let mut dict_params = Vec::new();
+        let mut fresh = None;
+        for p in params_vec {
+            if let Some(name) = p.as_symbol() {
+                param_names.push(name.to_string());
+            } else if let Some(names) = destructuring_keys(p) {
+                let names = names?;
+                let temp = fresh_dictionary_name(&mut fresh, compiler, args);
+                param_names.push(temp.clone());
+                dict_params.push((temp, names, p.location().clone()));
+            } else {
+                return Err(SheafError::Compile {
+                    message: format!("fn: parameter must be a symbol or {{:keys [...]}} pattern, got {}", p),
+                    location: p.location().clone(),
+                });
+            }
+        }
+        validate_dictionary_parameter_collisions(
+            &param_names,
+            &dict_params,
+            args[0].location(),
+        )?;
+        let mut body_forms = args[1..].to_vec();
+        if !dict_params.is_empty() {
+            let body = if body_forms.len() == 1 { body_forms.remove(0) } else {
+                let mut forms = vec![SheafValue::Symbol("do".to_string(), loc.clone())];
+                forms.extend(body_forms);
+                SheafValue::List(forms, loc.clone())
+            };
+            body_forms = vec![wrap_dictionary_params(body, &dict_params, loc)];
+        }
 
         // Compile the body with params registered as local variables so they
         // resolve as Symbol nodes (not FunctionRef).
@@ -569,11 +808,11 @@ impl SpecialForm for FnForm {
         }
 
         compiler.function_depth += 1;
-        let result = args[1..].iter().try_for_each(validate_function_body).and_then(|()| {
-            if args.len() == 2 {
-                compiler.compile(&args[1])
+        let result = body_forms.iter().try_for_each(validate_function_body).and_then(|()| {
+            if body_forms.len() == 1 {
+                compiler.compile(&body_forms[0])
             } else {
-                args[1..].iter().map(|expr| compiler.compile(expr))
+                body_forms.iter().map(|expr| compiler.compile(expr))
                     .collect::<SheafResult<Vec<_>>>().map(CompiledExpr::Do)
             }
         });
@@ -632,6 +871,46 @@ mod tests {
             assert!(compiler.local_vars.is_empty());
         }
         assert_eq!(compiler.registry["helper"].body.as_symbol(), Some("macro-data"));
+    }
+
+    #[test]
+    fn dictionary_binding_evaluates_its_source_once() {
+        let mut compiler = CompilerContext::new();
+        let source = crate::core::parse(
+            "(let [{:keys [x y]} (compute)] (+ x y))", "<destructure-test>",
+        ).unwrap();
+        let compiled = compiler.compile(&source[0]).unwrap();
+        let CompiledExpr::Let { bindings, .. } = compiled else { panic!("expected let") };
+        assert_eq!(bindings.len(), 3);
+        assert!(matches!(
+            &bindings[0].1,
+            CompiledExpr::FunctionCall { name, args, .. } if name == "compute" && args.is_empty()
+        ));
+        assert!(bindings.iter().skip(1).all(|(_, value)| matches!(
+            value, CompiledExpr::FunctionCall { name, .. } if name == "get"
+        )));
+    }
+
+    #[test]
+    fn dictionary_parameter_patterns_are_shared_by_defn_and_fn() {
+        for source in [
+            "(defn add [{:keys [x y]}] (+ x y))",
+            "(fn [{:keys [x y]}] (+ x y))",
+        ] {
+            let mut compiler = CompilerContext::new();
+            let parsed = crate::core::parse(source, "<destructure-test>").unwrap();
+            compiler.compile(&parsed[0]).unwrap();
+        }
+    }
+
+    #[test]
+    fn generated_dictionary_names_do_not_capture_source_names() {
+        let mut compiler = CompilerContext::new();
+        let source = crate::core::parse(
+            "(let [__lexical_0_dictionary 90 {:keys [x]} {:x 2}] (+ x __lexical_0_dictionary))",
+            "<destructure-test>",
+        ).unwrap();
+        compiler.compile(&source[0]).unwrap();
     }
 
     #[test]

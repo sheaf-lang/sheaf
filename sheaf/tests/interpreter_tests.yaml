@@ -968,3 +968,45 @@
   test: >
     (scan (fn [carry x] (let [[h c] carry] [(+ h x) c])) [0.0 0.0] '[1.0 2.0 3.0])
   expected: "ERROR: <eval>:1: runtime error: scan: fn returned a 2-element tensor, but the carry is not a scalar; return a list/tuple [new-carry output] instead"
+- name: let-dictionary-destructure
+  test: (let [{:keys [x y]} {:x 2 :y 3}] (+ x y))
+  expected: "5"
+- name: let-dictionary-destructure-successive
+  test: (let [{:keys [outer]} {:outer {:a 4 :b 5}} {:keys [a b]} outer] (+ a b))
+  expected: "9"
+- name: let-vector-dictionary-destructure
+  test: (let [[{:keys [x y]} z] [{:x 1 :y 2} 3]] (+ x y z))
+  expected: "6"
+- name: defn-dictionary-destructure
+  test: (do (defn combine [{:keys [x y]} {:keys [a b]}] (+ (* x a) (* y b))) (combine {:x 2 :y 3} {:a 4 :b 5}))
+  expected: "23"
+- name: fn-dictionary-destructure
+  test: (map (fn [{:keys [x y]}] (+ x y)) [{:x 1 :y 2} {:x 3 :y 4}])
+  expected: "[3, 7]"
+- name: dictionary-destructure-shadowing-and-capture
+  test: (let [x 20 f (fn [{:keys [x y]}] (+ x y))] (+ x (f {:x 1 :y 2})))
+  expected: "23"
+- name: dictionary-destructure-hygiene
+  test: (let [__lexical_0_dictionary 90 {:keys [x]} {:x 2}] (+ x __lexical_0_dictionary))
+  expected: "92"
+- name: dictionary-destructure-parameter-collision
+  test: (defn invalid [x {:keys [x]}] x)
+  expected: "ERROR: <eval>:1: compile error: duplicate function parameter name 'x'"
+- name: dictionary-destructure-fn-parameter-collision
+  test: (fn [{:keys [x]} x] x)
+  expected: "ERROR: <eval>:1: compile error: duplicate function parameter name 'x'"
+- name: duplicate-ordinary-function-parameters
+  test: (do (defn repeated [_ _] 3) [((fn [_ _] 4) 1 2) (repeated 1 2)])
+  expected: "[4. 3.]"
+- name: dictionary-destructure-missing-key
+  test: (let [{:keys [x]} {}] x)
+  expected: "nil"
+- name: dictionary-destructure-duplicate-key
+  test: (let [{:keys [x x]} {:x 1}] x)
+  expected: "ERROR: <eval>:1: compile error: duplicate name 'x' in dictionary destructuring"
+- name: dictionary-destructure-invalid-pattern
+  test: (let [{:keys [1]} {:x 1}] 0)
+  expected: "ERROR: <eval>:1: compile error: entries in {:keys [...]} must be symbols, got 1"
+- name: vag-dictionary-destructure
+  test: ((value-and-grad (fn [{:keys [w b]}] (sum (+ (* w 3.0) b)))) {:w 2.0 :b 1.0})
+  expected: "[7.0, {:b 1., :w 3.}]"
