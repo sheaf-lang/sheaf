@@ -47,7 +47,10 @@ rust_library(
     link_deps = [
         "//bazel:platform_runtime_libs",
         "@iree//runtime/src/iree/runtime",
-    ],
+    ] + select({
+        "@platforms//os:macos": ["@iree//runtime/src/iree/hal/utils:caching_allocator"],
+        "//conditions:default": [],
+    }),
     rustc_env = {
         "OUT_DIR": "$(execpath :generated_version)",
         "PRELUDE_OUT_DIR": "$(execpath //sheaf/lib:prelude_image)",
@@ -57,9 +60,13 @@ rust_library(
         "--cfg=iree_runtime",
         "--check-cfg=cfg(cargo_source_prelude)",
         "--check-cfg=cfg(iree_runtime)",
+        "--check-cfg=cfg(iree_metal_pool)",
         "--check-cfg=cfg(sheaf_frontend)",
         "--check-cfg=cfg(test)",
-    ],
+    ] + select({
+        "@platforms//os:macos": ["--cfg=iree_metal_pool"],
+        "//conditions:default": [],
+    }),
     deps = all_crate_deps(normal = True),
 )
 

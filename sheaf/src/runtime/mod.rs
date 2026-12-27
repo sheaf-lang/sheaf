@@ -19,6 +19,8 @@ pub mod iree_session;
 pub mod jit;
 #[cfg(iree_runtime)]
 pub mod toolchain;
+#[cfg(all(iree_runtime, iree_metal_pool))]
+mod metal_allocator;
 
 pub fn report_jit_profile() {
     #[cfg(iree_runtime)]

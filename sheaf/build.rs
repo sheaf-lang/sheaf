@@ -49,6 +49,7 @@ fn main() {
     // Tell Rust code that IREE is available
     println!("cargo:rustc-check-cfg=cfg(cargo_source_prelude)");
     println!("cargo:rustc-check-cfg=cfg(iree_runtime)");
+    println!("cargo:rustc-check-cfg=cfg(iree_metal_pool)");
     println!("cargo:rustc-check-cfg=cfg(sheaf_frontend)");
     println!("cargo:rustc-cfg=cargo_source_prelude");
     println!("cargo:rustc-cfg=iree_runtime");

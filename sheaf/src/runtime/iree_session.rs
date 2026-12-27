@@ -166,6 +166,14 @@ impl IreeSession {
                     None => format!("failed to create IREE device (tried: {})", driver_names.join(", ")),
                 }));
             }
+            #[cfg(iree_metal_pool)]
+            if chosen_driver == "metal"
+                && let Err(error) = super::metal_allocator::configure(device)
+            {
+                iree_hal_device_release(device);
+                iree_runtime_instance_release(instance);
+                return Err(error);
+            }
             let backend = match chosen_driver {
                 "metal" => "metal-spirv",
                 "vulkan" => "vulkan-spirv",
@@ -734,7 +742,7 @@ impl Drop for IreeSession {
 }
 
 /// Format an IREE status for an error message, without consuming it.
-unsafe fn status_message(status: iree_status_t) -> String {
+pub(super) unsafe fn status_message(status: iree_status_t) -> String {
     let mut buffer = [0u8; 1024];
     let mut length = 0usize;
     unsafe {
