@@ -3,6 +3,8 @@
 //! f16 and bf16 tensors go straight to the device, as DeviceBuffers.
 //! Flat dot-separated keys are auto-nested into hierarchical dicts;
 //! contiguous numeric siblings (0, 1, 2, ...) become Value::List.
+//! With `:select`, only the named tensors are read, and they are returned in
+//! the tree given by the caller.
 
 use crate::core::error::SheafError;
 use crate::interpreter::array_file::expand_glob;
@@ -46,34 +48,190 @@ impl Loader {
     }
 }
 
-/// Loads a safetensors file. Tensors are read one at a time, so the file is
-/// never held in memory as a whole.
-pub fn load_safetensors(path: &str, options: LoadOptions) -> Result<Value, SheafError> {
-    let mut tensors = FlatTensors::new();
-    read_tensors(path, None, &Loader::new(options), &mut tensors)?;
-    Ok(nest_tensors(tensors))
+/// Tensors picked by `:select`, and the tree they are returned in. Each
+/// string leaf of the tree is the exact name of a tensor in the checkpoint,
+/// as in `{:embedding "model.embed_tokens.weight" :layers [...]}`.
+#[derive(Debug)]
+pub struct Selection {
+    tree: Picked,
+    names: BTreeSet<String>,
 }
 
-/// Loads the safetensors files matching `pattern` as one set of tensors.
-pub fn load_safetensors_glob(pattern: &str, options: LoadOptions) -> Result<Value, SheafError> {
-    let mut tensors = FlatTensors::new();
-    let loader = Loader::new(options);
-    for path in expand_glob(pattern)? {
-        read_tensors(&path, None, &loader, &mut tensors)?;
+#[derive(Debug)]
+enum Picked {
+    Dict(BTreeMap<String, Picked>),
+    List(Vec<Picked>),
+    Tensor(String),
+}
+
+impl Selection {
+    /// Reads the tree given to `:select`. Dicts and lists give their shape
+    /// to the result, strings name the tensors.
+    pub fn parse(tree: &Value) -> Result<Self, SheafError> {
+        let mut names = BTreeSet::new();
+        let tree = Self::parse_node(tree, &mut Vec::new(), &mut names)?;
+        Ok(Self { tree, names })
     }
-    Ok(nest_tensors(tensors))
+
+    fn parse_node(value: &Value, path: &mut Vec<String>, names: &mut BTreeSet<String>) -> Result<Picked, SheafError> {
+        match value {
+            Value::String(name) => {
+                names.insert(name.clone());
+                Ok(Picked::Tensor(name.clone()))
+            }
+            Value::Dict(map) => {
+                let mut picked = BTreeMap::new();
+                for (key, child) in map {
+                    path.push(format!(":{key}"));
+                    picked.insert(key.clone(), Self::parse_node(child, path, names)?);
+                    path.pop();
+                }
+                Ok(Picked::Dict(picked))
+            }
+            Value::List(items) | Value::Tuple(items) => {
+                let mut picked = Vec::with_capacity(items.len());
+                for (index, child) in items.iter().enumerate() {
+                    path.push(index.to_string());
+                    picked.push(Self::parse_node(child, path, names)?);
+                    path.pop();
+                }
+                Ok(Picked::List(picked))
+            }
+            other => Err(runtime_error(format!(
+                "io load: :select takes dicts and lists of tensor names, got {}{}",
+                other.short_desc(), place(path),
+            ))),
+        }
+    }
+
+    /// Fails if `exists` does not find some of the selected names. The error
+    /// says where each one is in the tree.
+    fn check_names(&self, context: &str, exists: impl Fn(&str) -> bool) -> Result<(), SheafError> {
+        const SHOWN: usize = 10;
+        let missing: Vec<&String> = self.names.iter().filter(|name| !exists(name)).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut list = missing.iter().take(SHOWN)
+            .map(|name| format!("'{name}'{}", place(&self.place_of(name))))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if missing.len() > SHOWN {
+            list.push_str(&format!(", and {} more", missing.len() - SHOWN));
+        }
+        let noun = if missing.len() == 1 { "tensor" } else { "tensors" };
+        Err(runtime_error(format!("io load '{context}': no {noun} {list}")))
+    }
+
+    /// Path in the tree of the first leaf naming `name`.
+    fn place_of(&self, name: &str) -> Vec<String> {
+        fn find(node: &Picked, name: &str, path: &mut Vec<String>) -> bool {
+            match node {
+                Picked::Tensor(leaf) => leaf == name,
+                Picked::Dict(map) => map.iter().any(|(key, child)| {
+                    path.push(format!(":{key}"));
+                    find(child, name, path) || { path.pop(); false }
+                }),
+                Picked::List(items) => items.iter().enumerate().any(|(index, child)| {
+                    path.push(index.to_string());
+                    find(child, name, path) || { path.pop(); false }
+                }),
+            }
+        }
+        let mut path = Vec::new();
+        find(&self.tree, name, &mut path);
+        path
+    }
+
+    /// Puts the loaded tensors in the tree. A tensor named twice is shared.
+    /// Fails if a selected tensor was not loaded, as when a file of a glob
+    /// changes between the check of the names and the read.
+    fn build(&self, context: &str, tensors: &FlatTensors) -> Result<Value, SheafError> {
+        self.check_names(context, |name| tensors.contains_key(name))?;
+        fn build(node: &Picked, tensors: &FlatTensors) -> Value {
+            match node {
+                Picked::Tensor(name) => tensors[name].1.clone(),
+                Picked::Dict(map) => Value::Dict(
+                    map.iter().map(|(key, child)| (key.clone(), build(child, tensors))).collect(),
+                ),
+                Picked::List(items) => Value::List(items.iter().map(|child| build(child, tensors)).collect()),
+            }
+        }
+        Ok(build(&self.tree, tensors))
+    }
+}
+
+/// ` at [:layers 0 :query]` for an error message, or nothing at the root.
+fn place(path: &[String]) -> String {
+    if path.is_empty() { String::new() } else { format!(" at [{}]", path.join(" ")) }
+}
+
+/// Loads a safetensors file. Tensors are read one at a time, so the file is
+/// never held in memory as a whole.
+pub fn load_safetensors(path: &str, options: LoadOptions, selection: Option<&Selection>) -> Result<Value, SheafError> {
+    let header = Header::read(path)?;
+    if let Some(selection) = selection {
+        selection.check_names(path, |name| header.contains(name))?;
+    }
+    let mut tensors = FlatTensors::new();
+    read_tensors(&header, selection.map(|selection| &selection.names), &Loader::new(options), &mut tensors)?;
+    assemble(tensors, path, selection)
+}
+
+/// Loads the safetensors files matching `pattern` as one set of tensors,
+/// opening one file at a time. With a selection, a first pass over the
+/// headers checks that every name is in some file before any data is read.
+pub fn load_safetensors_glob(
+    pattern: &str,
+    options: LoadOptions,
+    selection: Option<&Selection>,
+) -> Result<Value, SheafError> {
+    let paths = expand_glob(pattern)?;
+    if let Some(selection) = selection {
+        let mut found = BTreeSet::new();
+        for path in &paths {
+            let header = Header::read(path)?;
+            found.extend(selection.names.iter().map(String::as_str).filter(|name| header.contains(name)));
+        }
+        selection.check_names(pattern, |name| found.contains(name))?;
+    }
+    let loader = Loader::new(options);
+    let mut tensors = FlatTensors::new();
+    for path in &paths {
+        read_tensors(&Header::read(path)?, selection.map(|selection| &selection.names), &loader, &mut tensors)?;
+    }
+    assemble(tensors, pattern, selection)
+}
+
+/// Puts loaded tensors in the selected tree, or nests them by their names.
+fn assemble(tensors: FlatTensors, context: &str, selection: Option<&Selection>) -> Result<Value, SheafError> {
+    match selection {
+        Some(selection) => selection.build(context, &tensors),
+        None => Ok(nest_tensors(tensors)),
+    }
 }
 
 /// Loads the tensors listed in a HuggingFace shard index, such as
-/// `model.safetensors.index.json`, from the files next to it.
-pub fn load_safetensors_index(path: &str, options: LoadOptions) -> Result<Value, SheafError> {
+/// `model.safetensors.index.json`, from the files next to it. With a
+/// selection, only the shards holding selected tensors are opened.
+pub fn load_safetensors_index(
+    path: &str,
+    options: LoadOptions,
+    selection: Option<&Selection>,
+) -> Result<Value, SheafError> {
     let error = |message: String| runtime_error(format!("io load '{path}': {message}"));
     let text = std::fs::read_to_string(path).map_err(|e| error(e.to_string()))?;
     let index: serde_json::Value = serde_json::from_str(&text).map_err(|e| error(e.to_string()))?;
     let weight_map = index.get("weight_map").and_then(|map| map.as_object())
         .ok_or_else(|| error("the index has no weight_map".into()))?;
+    if let Some(selection) = selection {
+        selection.check_names(path, |name| weight_map.contains_key(name))?;
+    }
     let mut files: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for (key, file) in weight_map {
+        if selection.is_some_and(|selection| !selection.names.contains(key)) {
+            continue;
+        }
         let file = file.as_str()
             .ok_or_else(|| error(format!("the file of '{key}' is not a string")))?;
         files.entry(file).or_default().insert(key.clone());
@@ -83,36 +241,58 @@ pub fn load_safetensors_index(path: &str, options: LoadOptions) -> Result<Value,
     let loader = Loader::new(options);
     for (file, keys) in &files {
         let shard = directory.join(file).to_string_lossy().into_owned();
-        read_tensors(&shard, Some(keys), &loader, &mut tensors)?;
-        if let Some(missing) = keys.iter().find(|key| !tensors.contains_key(*key)) {
+        let header = Header::read(&shard)?;
+        if let Some(missing) = keys.iter().find(|key| !header.contains(key)) {
             return Err(error(format!("'{shard}' has no tensor '{missing}'")));
         }
+        read_tensors(&header, Some(keys), &loader, &mut tensors)?;
     }
-    Ok(nest_tensors(tensors))
+    assemble(tensors, path, selection)
+}
+
+/// Header of a safetensors file, read before any of its tensors.
+struct Header {
+    path: String,
+    file: File,
+    data_start: u64,
+    data_length: u64,
+    entries: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Header {
+    fn read(path: &str) -> Result<Self, SheafError> {
+        let error = |message: String| runtime_error(format!("io load '{path}': {message}"));
+        let file = File::open(path).map_err(|e| error(e.to_string()))?;
+        let length = file.metadata().map_err(|e| error(e.to_string()))?.len();
+        let mut size = [0u8; 8];
+        file.read_exact_at(&mut size, 0).map_err(|_| error("file too small for a safetensors header".into()))?;
+        let header_size = u64::from_le_bytes(size);
+        let data_start = 8u64.checked_add(header_size).filter(|start| *start <= length)
+            .ok_or_else(|| error(format!("header size {header_size} exceeds file length {length}")))?;
+        let mut header = vec![0u8; header_size as usize];
+        file.read_exact_at(&mut header, 8).map_err(|e| error(e.to_string()))?;
+        let entries = serde_json::from_slice(&header).map_err(|e| error(format!("invalid header: {e}")))?;
+        Ok(Self { path: path.to_string(), file, data_start, data_length: length - data_start, entries })
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        name != "__metadata__" && self.entries.contains_key(name)
+    }
 }
 
 /// Reads the tensors of one file into `out`, or only those in `only`.
+/// Other entries are skipped without checking their metadata.
 fn read_tensors(
-    path: &str,
+    header: &Header,
     only: Option<&BTreeSet<String>>,
     loader: &Loader,
     out: &mut FlatTensors,
 ) -> Result<(), SheafError> {
+    let Header { path, file, data_start, data_length, entries } = header;
+    let (data_start, data_length) = (*data_start, *data_length);
     let error = |message: String| runtime_error(format!("io load '{path}': {message}"));
-    let file = File::open(path).map_err(|e| error(e.to_string()))?;
-    let length = file.metadata().map_err(|e| error(e.to_string()))?.len();
-    let mut size = [0u8; 8];
-    file.read_exact_at(&mut size, 0).map_err(|_| error("file too small for a safetensors header".into()))?;
-    let header_size = u64::from_le_bytes(size);
-    let data_start = 8u64.checked_add(header_size).filter(|start| *start <= length)
-        .ok_or_else(|| error(format!("header size {header_size} exceeds file length {length}")))?;
-    let mut header = vec![0u8; header_size as usize];
-    file.read_exact_at(&mut header, 8).map_err(|e| error(e.to_string()))?;
-    let header: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&header)
-        .map_err(|e| error(format!("invalid header: {e}")))?;
-    let data_length = length - data_start;
 
-    for (key, info) in &header {
+    for (key, info) in entries {
         if key == "__metadata__" || only.is_some_and(|keys| !keys.contains(key)) {
             continue;
         }
@@ -150,11 +330,11 @@ fn read_tensors(
             element,
             shape: &shape,
         };
-        let value = read_tensor(&file, &span, target, loader).map_err(|message| invalid(&message))?;
+        let value = read_tensor(file, &span, target, loader).map_err(|message| invalid(&message))?;
         if let Some((source, _)) = out.get(key) {
             return Err(error(format!("tensor '{key}' is also in '{source}'")));
         }
-        out.insert(key.clone(), (path.to_string(), value));
+        out.insert(key.clone(), (path.clone(), value));
     }
     Ok(())
 }
@@ -574,7 +754,7 @@ mod tests {
         let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("sheaf_safetensors_{}_{id}.safetensors", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
-        let loaded = load_safetensors(&path.to_string_lossy(), options);
+        let loaded = load_safetensors(&path.to_string_lossy(), options, None);
         std::fs::remove_file(&path).unwrap();
         loaded
     }
@@ -707,6 +887,146 @@ mod tests {
             assert!(matches!(get(&loaded, "ids"), Value::Tensor { dtype: Dtype::I32, .. }));
             assert_eq!(tdata(get(&loaded, "ids")).as_slice().unwrap(), [1.0, 2.0, 3.0]);
         }
+    }
+
+    /// Selection tree from JSON: objects are dicts, arrays lists, strings names.
+    fn selection(tree: serde_json::Value) -> Selection {
+        fn value(tree: serde_json::Value) -> Value {
+            match tree {
+                serde_json::Value::String(name) => Value::String(name),
+                serde_json::Value::Array(items) => Value::List(items.into_iter().map(value).collect()),
+                serde_json::Value::Object(map) => Value::Dict(map.into_iter().map(|(k, v)| (k, value(v))).collect()),
+                other => panic!("unexpected {other}"),
+            }
+        }
+        Selection::parse(&value(tree)).unwrap()
+    }
+
+    fn select_bytes(bytes: &[u8], tree: serde_json::Value, options: LoadOptions) -> Result<Value, SheafError> {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("sheaf_select_{}_{id}.safetensors", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let loaded = load_safetensors(&path.to_string_lossy(), options, Some(&selection(tree)));
+        std::fs::remove_file(&path).unwrap();
+        loaded
+    }
+
+    fn dtype_of(value: &Value) -> Dtype {
+        match value {
+            Value::Tensor { dtype, .. } => *dtype,
+            Value::DeviceBuffer(buffer) => buffer.dtype,
+            other => panic!("expected a tensor, got {}", other.type_name()),
+        }
+    }
+
+    /// A checkpoint shaped like a HuggingFace one: bf16 matrices, an i32
+    /// tensor, and two numbered layers.
+    fn checkpoint() -> Vec<u8> {
+        let layer = |a: f32| Value::Dict([
+            ("q".to_string(), typed_tensor(&[a, a + 1.0], &[2], Dtype::BF16)),
+            ("k".to_string(), typed_tensor(&[a + 2.0], &[1], Dtype::BF16)),
+        ].into_iter().collect());
+        let model = Value::Dict([
+            ("embed".to_string(), typed_tensor(&[1.0, 2.0, 3.0, 4.0], &[2, 2], Dtype::BF16)),
+            ("ids".to_string(), typed_tensor(&[7.0, 8.0], &[2], Dtype::I32)),
+            ("layers".to_string(), Value::List(vec![layer(10.0), layer(20.0)])),
+        ].into_iter().collect());
+        save_safetensors(&Value::Dict([("model".to_string(), model)].into_iter().collect())).unwrap()
+    }
+
+    #[test]
+    fn select_returns_the_given_tree() {
+        let tree = serde_json::json!({
+            "embedding": {"tokens": "model.embed"},
+            "layers": [{"query": "model.layers.1.q"}, {"query": "model.layers.0.q", "key": "model.layers.0.k"}],
+            "ids": "model.ids",
+            "empty": {"dict": {}, "list": []},
+        });
+        let loaded = select_bytes(&checkpoint(), tree, LoadOptions { dtype: Some(Dtype::F16) }).unwrap();
+        let Value::Dict(root) = &loaded else { panic!("expected a dict") };
+        assert_eq!(root.keys().collect::<Vec<_>>(), ["embedding", "empty", "ids", "layers"]);
+        let tokens = get(get(&loaded, "embedding"), "tokens");
+        assert_eq!(dtype_of(tokens), Dtype::F16);
+        assert_eq!(tdata(&tokens.ensure_host().unwrap()).shape(), [2, 2]);
+        assert!(matches!(get(&loaded, "ids"), Value::Tensor { dtype: Dtype::I32, .. }));
+        let layers = get(&loaded, "layers");
+        let host = |v: &Value| tdata(&v.ensure_host().unwrap()).iter().copied().collect::<Vec<_>>();
+        assert_eq!(host(get(at(layers, 0), "query")), [20.0, 21.0]);
+        assert_eq!(host(get(at(layers, 1), "query")), [10.0, 11.0]);
+        assert_eq!(host(get(at(layers, 1), "key")), [12.0]);
+        let Value::Dict(layer) = at(layers, 0) else { panic!("expected a dict") };
+        assert_eq!(layer.len(), 1);
+        assert!(matches!(get(get(&loaded, "empty"), "dict"), Value::Dict(map) if map.is_empty()));
+        assert!(matches!(get(get(&loaded, "empty"), "list"), Value::List(items) if items.is_empty()));
+
+        let single = select_bytes(&checkpoint(), serde_json::json!("model.layers.0.k"), LoadOptions::default()).unwrap();
+        assert_eq!(dtype_of(&single), Dtype::BF16);
+    }
+
+    /// A tensor named twice is read once and shared by both places.
+    #[test]
+    fn select_shares_a_tensor_named_twice() {
+        let tree = serde_json::json!({"embed": "model.embed", "head": {"weight": "model.embed"}});
+        for dtype in [None, Some(Dtype::F32)] {
+            let loaded = select_bytes(&checkpoint(), tree.clone(), LoadOptions { dtype }).unwrap();
+            let (embed, head) = (get(&loaded, "embed"), get(get(&loaded, "head"), "weight"));
+            match (embed, head) {
+                (Value::Tensor { data: a, .. }, Value::Tensor { data: b, .. }) => assert!(Arc::ptr_eq(a, b)),
+                (Value::DeviceBuffer(a), Value::DeviceBuffer(b)) => assert!(Arc::ptr_eq(a, b)),
+                _ => panic!("expected two tensors of the same kind"),
+            }
+        }
+    }
+
+    /// A tensor left out of the selection is never read: here its data lies
+    /// past the end of the file, which fails any load that reads it.
+    #[test]
+    fn select_skips_tensors_left_out() {
+        let root = Value::Dict([
+            ("a".to_string(), tensor(&[1.0, 2.0], &[2])),
+            ("b".to_string(), tensor(&[3.0, 4.0, 5.0, 6.0], &[4])),
+        ].into_iter().collect());
+        let mut bytes = save_safetensors(&root).unwrap();
+        bytes.truncate(bytes.len() - 8);
+        let error = load_bytes(&bytes).unwrap_err().to_string();
+        assert!(error.contains("tensor 'b'") && error.contains("exceed the data length"), "{error}");
+        let loaded = select_bytes(&bytes, serde_json::json!({"x": "a"}), LoadOptions::default()).unwrap();
+        assert_eq!(tdata(get(&loaded, "x")).as_slice().unwrap(), [1.0, 2.0]);
+    }
+
+    #[test]
+    fn select_reports_every_missing_name() {
+        let tree = serde_json::json!({"layers": [{"query": "model.layers.0.q"}, {"query": "model.layers.2.q"}], "x": "__metadata__"});
+        let error = select_bytes(&checkpoint(), tree, LoadOptions::default()).unwrap_err().to_string();
+        assert!(error.contains("no tensors '__metadata__' at [:x], 'model.layers.2.q' at [:layers 1 :query]"), "{error}");
+
+        let many: Vec<_> = (0..12).map(|i| serde_json::json!(format!("missing.{i:02}"))).collect();
+        let error = select_bytes(&checkpoint(), serde_json::Value::Array(many), LoadOptions::default())
+            .unwrap_err().to_string();
+        assert!(error.contains("'missing.09' at [9], and 2 more"), "{error}");
+        assert!(!error.contains("missing.10"), "{error}");
+    }
+
+    /// A selected tensor that is not among the loaded ones, as when a file
+    /// of a glob loses it between the two passes, is an error.
+    #[test]
+    fn select_reports_a_tensor_lost_after_the_check() {
+        let selection = selection(serde_json::json!({"kept": "a", "layers": [{"w": "b"}]}));
+        let mut tensors = FlatTensors::new();
+        tensors.insert("a".to_string(), ("one.safetensors".to_string(), tensor(&[1.0], &[1])));
+        let error = selection.build("model-*.safetensors", &tensors).unwrap_err().to_string();
+        assert!(error.contains("io load 'model-*.safetensors': no tensor 'b' at [:layers 0 :w]"), "{error}");
+    }
+
+    #[test]
+    fn select_rejects_leaves_other_than_names() {
+        let tree = Value::Dict([(
+            "layers".to_string(),
+            Value::List(vec![Value::Dict([("query".to_string(), Value::Keyword("q".into()))].into_iter().collect())]),
+        )].into_iter().collect());
+        let error = Selection::parse(&tree).unwrap_err().to_string();
+        assert!(error.contains("dicts and lists of tensor names, got :q at [:layers 0 :query]"), "{error}");
     }
 
     #[test]

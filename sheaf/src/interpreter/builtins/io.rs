@@ -1,5 +1,5 @@
 use super::*;
-use super::safetensors::LoadOptions;
+use super::safetensors::{LoadOptions, Selection};
 use crate::interpreter::array_file::{self, ArrayFile, StorageType};
 use std::sync::Arc;
 
@@ -272,15 +272,17 @@ fn builtin_io(args: &[Value], _kw: &BTreeMap<String, Value>) -> R {
                 Some(Value::String(s)) => s,
                 _ => return Err(runtime_error("io load: expected path string")),
             };
-            let (hint, options) = load_arguments(&args[2..])?;
+            let (hint, options, selection) = load_arguments(&args[2..])?;
             let (format, storage) = resolve_format(path, hint, "io load")?;
-            if options.dtype.is_some()
-                && !matches!(format, Some(Format::Safetensors | Format::SafetensorsIndex))
-            {
-                return Err(runtime_error(format!(
-                    "io load '{}': the :dtype option only applies to safetensors files", path
-                )));
+            let safetensors = matches!(format, Some(Format::Safetensors | Format::SafetensorsIndex));
+            for (given, option) in [(options.dtype.is_some(), "dtype"), (selection.is_some(), "select")] {
+                if given && !safetensors {
+                    return Err(runtime_error(format!(
+                        "io load '{}': the :{} option only applies to safetensors files", path, option
+                    )));
+                }
             }
+            let selection = selection.as_ref();
             match format {
                 Some(Format::Npy) => {
                     if storage.is_some() {
@@ -307,11 +309,11 @@ fn builtin_io(args: &[Value], _kw: &BTreeMap<String, Value>) -> R {
                     return Ok(Value::ArrayFile(Arc::new(array)));
                 }
                 Some(Format::Safetensors) if array_file::is_glob(path) => {
-                    return super::safetensors::load_safetensors_glob(path, options);
+                    return super::safetensors::load_safetensors_glob(path, options, selection);
                 }
-                Some(Format::Safetensors) => return super::safetensors::load_safetensors(path, options),
+                Some(Format::Safetensors) => return super::safetensors::load_safetensors(path, options, selection),
                 Some(Format::SafetensorsIndex) => {
-                    return super::safetensors::load_safetensors_index(path, options);
+                    return super::safetensors::load_safetensors_index(path, options, selection);
                 }
                 Some(Format::Text) => {
                     return std::fs::read_to_string(path)
@@ -418,10 +420,11 @@ fn hint_argument(arg: Option<&Value>, context: &str) -> Result<Hint, SheafError>
 }
 
 /// Arguments of load after the path: an optional format hint or storage
-/// dtype, then options, as in `(io "load" path :dtype :f16)`.
-fn load_arguments(args: &[Value]) -> Result<(Hint, LoadOptions), SheafError> {
+/// dtype, then options, as in `(io "load" path :dtype :f16 :select tree)`.
+fn load_arguments(args: &[Value]) -> Result<(Hint, LoadOptions, Option<Selection>), SheafError> {
     let mut hint = Hint::None;
     let mut options = LoadOptions::default();
+    let mut selection = None;
     let mut index = 0;
     while index < args.len() {
         match &args[index] {
@@ -438,6 +441,15 @@ fn load_arguments(args: &[Value]) -> Result<(Hint, LoadOptions), SheafError> {
                 }
                 index += 2;
             }
+            Value::Keyword(name) if name == "select" => {
+                let tree = args.get(index + 1).ok_or_else(|| runtime_error(
+                    "io load: the :select argument takes a tree of tensor names",
+                ))?;
+                if selection.replace(Selection::parse(tree)?).is_some() {
+                    return Err(runtime_error("io load: the :select argument is given twice"));
+                }
+                index += 2;
+            }
             arg if index == 0 => {
                 hint = hint_argument(Some(arg), "io load")?;
                 index += 1;
@@ -450,7 +462,7 @@ fn load_arguments(args: &[Value]) -> Result<(Hint, LoadOptions), SheafError> {
             }
         }
     }
-    Ok((hint, options))
+    Ok((hint, options, selection))
 }
 
 /// Resolves the format of a file from the hint, or else from its extension.

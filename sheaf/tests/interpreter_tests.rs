@@ -414,6 +414,91 @@ fn test_io_safetensors_shards() {
 }
 
 #[test]
+fn test_io_safetensors_select() {
+    use sheaf_compiler::interpreter::value::Value;
+
+    let dir = std::env::temp_dir().join(format!("sheaf_io_safetensors_select_{}", std::process::id()));
+    struct Guard<'a>(&'a std::path::Path);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0);
+        }
+    }
+    let _cleanup = Guard(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(name).display().to_string();
+
+    let save = format!(
+        r#"
+        (do (io "save" "{one}" {{:h [{{:w [1.0 2.0]}} {{:w [3.0 4.0]}}]}})
+            (io "save" "{two}" {{:wte [5.0 6.0] :extra [0.0]}})
+            (io "save" "{three}" {{:extra [1.0]}})
+            (io "save" "{early}" {{:a [1.0]}})
+            (io "save" "{late}" {{:b [2.0]}}))
+        "#,
+        early = file("late-1.safetensors"),
+        late = file("late-2.safetensors"),
+        one = file("model-00001.safetensors"),
+        two = file("model-00002.safetensors"),
+        three = file("model-00003.safetensors"),
+    );
+    eval_exprs(&save).expect("save shards");
+    let index = serde_json::json!({
+        "weight_map": {
+            "h.0.w": "model-00001.safetensors",
+            "h.1.w": "model-00001.safetensors",
+            "wte": "model-00002.safetensors",
+            "lost": "model-absent.safetensors",
+        },
+    });
+    std::fs::write(file("model.safetensors.index.json"), index.to_string()).unwrap();
+
+    // Names are checked across all files of a glob, and the layer names are
+    // built with str, as a real model would do.
+    // wte is only in the second file, h only in the first.
+    let select = r#"{:embed "wte" :layers (map (fn [i] {:w (str "h." i ".w")}) '(1 0)) :none []}"#;
+    let src = format!(
+        r#"[(io "load" "{one}" :select {{:w "h.1.w"}})
+            (io "load" "{late}" :select {{:b "b"}})
+            (io "load" "{glob}" :select {select})
+            (io "load" "{index}" :dtype :f32 :select {select})
+            (io "load" "{index}" :select {{}})]"#,
+        one = file("model-00001.safetensors"),
+        glob = file("model-*.safetensors"),
+        late = file("late-*.safetensors"),
+        index = file("model.safetensors.index.json"),
+    );
+    let val = eval_exprs(&src).expect("load selections");
+    let Value::List(items) = val else { panic!("expected a list, got {}", val.type_name()) };
+    let rendered: Vec<String> = items.iter().map(|item| item.to_string()).collect();
+    assert_eq!(rendered[0], "{:w [3. 4.]}");
+    // A name found only in the last file of a glob.
+    assert_eq!(rendered[1], "{:b [2.]}");
+    // The index names a shard that does not exist, which is never opened.
+    for loaded in &items[2..4] {
+        let Value::Dict(map) = loaded else { panic!("expected a dict, got {}", loaded.type_name()) };
+        assert_eq!(map["embed"].to_string(), "[5. 6.]");
+        assert_eq!(map["layers"].to_string(), "[{:w [3. 4.]}, {:w [1. 2.]}]");
+        assert!(matches!(&map["none"], Value::List(items) if items.is_empty()));
+    }
+    assert_eq!(rendered[4], "{}");
+
+    for (src, message) in [
+        (format!(r#"(io "load" "{}" :select {{:x "extra"}})"#, file("model-*.safetensors")), "tensor 'extra' is also in"),
+        (format!(r#"(io "load" "{}" :select {{:x "nope"}})"#, file("model-*.safetensors")), "no tensor 'nope' at [:x]"),
+        (format!(r#"(io "load" "{}" :select {{:x "nope"}})"#, file("model.safetensors.index.json")), "no tensor 'nope' at [:x]"),
+        (format!(r#"(io "load" "{}" :select {{:x "lost"}})"#, file("model.safetensors.index.json")), "model-absent.safetensors"),
+        (format!(r#"(io "load" "{}" :select {{:x 1}})"#, file("model-00001.safetensors")), "got 1 at [:x]"),
+        (format!(r#"(io "load" "{}" :select {{}} :select {{}})"#, file("model-00001.safetensors")), "given twice"),
+        (format!(r#"(io "load" "{}" :select)"#, file("model-00001.safetensors")), "takes a tree of tensor names"),
+        (format!(r#"(io "load" "{}" :select {{}})"#, file("x.json")), ":select option only applies to safetensors"),
+    ] {
+        let error = eval_exprs(&src).expect_err(&src).to_string();
+        assert!(error.contains(message), "{src}: unexpected error {error}");
+    }
+}
+
+#[test]
 fn test_io_formats() {
     use sheaf_compiler::interpreter::value::Value;
 
