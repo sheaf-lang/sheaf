@@ -197,7 +197,7 @@ impl JitCompiler {
         let module_name = module_name_for(name, cache_key);
 
         let prepared = self.prepare(func_def, args)?;
-        let lowered = self.lower(func_def, registry, prepared)?;
+        let lowered = self.lower(func_def, args, registry, prepared)?;
         let emitted = self.emit_stablehlo(
             func_def,
             args,
@@ -272,6 +272,7 @@ impl JitCompiler {
     fn lower(
         &mut self,
         func_def: &FunctionDef,
+        args: &[Value],
         registry: &HashMap<String, FunctionDef>,
         prepared: PreparedFunction,
     ) -> Result<LoweredFunction, JitDiagnostic> {
@@ -285,6 +286,7 @@ impl JitCompiler {
         } = prepared;
 
         body = crate::autodiff::inline_function_calls(&body, registry);
+        body = static_inputs::resolve_lookups(&body, &func_def.params, args);
         for (param_name, index_map) in &param_index_maps {
             body = lower_get_calls(&body, param_name, index_map);
         }

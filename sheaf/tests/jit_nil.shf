@@ -1,0 +1,54 @@
+;; nil arguments decide branches at compile time. Run with --jit-strict.
+
+(defn causal-mask [query-positions key-positions window]
+  (let [p (reshape query-positions [-1 1])
+        k (reshape key-positions [1 -1])
+        causal (where (>= k 0.0) (<= k p) false)]
+    (if window
+      (where causal (< (- p k) window) false)
+      causal)))
+
+(def query-positions (tensor [0 1 2 3 600 601]))
+(def key-positions (tensor [0 1 2 3 -1 590]))
+(def causal
+  (tensor [[1 0 0 0 0 0] [1 1 0 0 0 0] [1 1 1 0 0 0]
+           [1 1 1 1 0 0] [1 1 1 1 0 1] [1 1 1 1 0 1]]))
+(def windowed
+  (tensor [[1 0 0 0 0 0] [1 1 0 0 0 0] [1 1 1 0 0 0]
+           [1 1 1 1 0 0] [0 0 0 0 0 1] [0 0 0 0 0 1]]))
+(guard :range [0 0] (- (float (causal-mask query-positions key-positions nil)) causal))
+(guard :range [0 0] (- (float (causal-mask query-positions key-positions 512)) windowed))
+(guard :range [0 0] (- (float (causal-mask query-positions key-positions nil)) causal))
+
+(def x (tensor [1.0 2.0]))
+
+;; The dead branch would not compile for this shape.
+(defn scale-or-shift [x w] (if w (reshape (* x w) [7 3]) (+ x 1.0)))
+(guard :range [0 0] (- (scale-or-shift x nil) (tensor [2.0 3.0])))
+
+(defn nested [p]
+  (let [{:keys [a b c]} p
+        m (get b :m)]
+    (if m (+ a (* m c)) (- (* a 10.0) (+ (get b :n) c)))))
+(def n (tensor [100.0 200.0]))
+(def c (tensor [3.0 4.0]))
+(guard :range [0 0] (- (nested {:a x :b {:m nil :n n} :c c}) (tensor [-93.0 -184.0])))
+(guard :range [0 0] (- (nested {:a x :b {:m (tensor [5.0 6.0]) :n n} :c c}) (tensor [16.0 26.0])))
+(guard :range [0 0] (- (nested {:a x :b {:m nil :n n} :c c}) (tensor [-93.0 -184.0])))
+
+;; A missing key takes the default, a present zero does not.
+(defn with-bias [p] (+ (get p :w) (get p :bias 7)))
+(guard :range [0 0] (- (with-bias {:w x}) (tensor [8.0 9.0])))
+(guard :range [0 0] (- (with-bias {:w x :bias 0.0}) x))
+
+(defn unused-key [p] (let [{:keys [a missing]} p] (* a 2.0)))
+(guard :range [0 0] (- (unused-key {:a x}) (tensor [2.0 4.0])))
+
+(defn train-step [w window]
+  ((value-and-grad (fn [p] (sum (if window (* p 3.0) (* p p))))) w))
+(let [[loss grad] (train-step x nil)]
+  (guard :range [5 5] loss)
+  (guard :range [0 0] (- grad (tensor [2.0 4.0]))))
+(let [[loss grad] (train-step x true)]
+  (guard :range [9 9] loss)
+  (guard :range [0 0] (- grad (tensor [3.0 3.0]))))

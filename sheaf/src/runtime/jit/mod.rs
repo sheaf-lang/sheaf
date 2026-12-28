@@ -560,9 +560,10 @@ fn runtime_type_matches(value: &Value, expected: &StableHLOType) -> bool {
 
     match (value, expected) {
         (
-            Value::Float(_) | Value::Int(_) | Value::Bool(_) | Value::Nil,
+            Value::Float(_) | Value::Int(_) | Value::Bool(_),
             StableHLOType::ScalarF32,
         ) => true,
+        (Value::Nil, StableHLOType::Tuple(types, None)) => types.is_empty(),
         (Value::Tensor { data, dtype }, StableHLOType::Tensor { shape, dtype: expected_dtype }) => {
             let actual_dtype = match dtype {
                 ElementType::F16 | ElementType::BF16 | ElementType::F32 => *dtype,
@@ -820,6 +821,8 @@ pub(crate) mod static_inputs;
 mod preprocess;
 mod support;
 mod vag;
+#[cfg(test)]
+mod nil_tests;
 
 #[cfg(test)]
 mod cache_key_tests {

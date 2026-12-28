@@ -247,6 +247,11 @@ impl JitCompiler {
         // Fold dict literal gets: (get {:gamma g :beta b} :gamma) -> g
         body = crate::autodiff::fold_dict_gets(&body);
 
+        // Resolve gets whose result depends only on the keys of a dict argument
+        body = static_inputs::resolve_lookups(
+            &body, &all_param_names[fn_params.len()..], &all_arg_values[fn_params.len()..],
+        );
+
         // Post-inline: re-lower dict access from inlined bodies
         for (param_name, index_map) in &param_index_maps {
             body = lower_get_calls(&body, param_name, index_map);

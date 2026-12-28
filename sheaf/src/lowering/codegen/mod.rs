@@ -169,6 +169,10 @@ impl<'a> CodeGenerator<'a> {
                 location: SourceLocation::unknown(),
             });
         };
+        // A nil leaf has no register, and its references are gone by now.
+        if matches!(value, CompiledExpr::Nil) {
+            return Ok(());
+        }
         let (reg, ty) = self.generate(value)?;
         if indices.is_empty() {
             self.bind_symbol(name, reg, ty);
@@ -610,6 +614,11 @@ impl<'a> CodeGenerator<'a> {
                     location: SourceLocation::unknown(),
                 })
             }
+            // Conditions on nil are folded earlier. Any other use of nil is an error.
+            CompiledExpr::Nil => Err(SheafError::Compile {
+                message: "nil can only be tested in a condition".into(),
+                location: SourceLocation::unknown(),
+            }),
             _ => Err(SheafError::Compile {
                 message: format!("Code generation not yet implemented for: {:?}", expr),
                 location: crate::core::error::SourceLocation::unknown(),

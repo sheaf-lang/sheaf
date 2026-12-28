@@ -362,6 +362,8 @@ fn flatten_value<'a>(val: &'a Value, out: &mut Vec<&'a Value>) -> Result<(), She
             out.push(val);
             Ok(())
         }
+        // Specialized away; the module has no parameter for it.
+        Value::Nil => Ok(()),
         _ => Err(iree_err(&format!(
             "cannot flatten {} for function call",
             val.type_name()
@@ -478,6 +480,7 @@ mod tests {
             Value::Tuple(vec![Value::Int(1), Value::Int(2)]),
             Value::List(vec![Value::Bool(false), Value::Bool(true)]),
             Value::List(Vec::new()),
+            Value::Nil,
         ] {
             let ty = crate::core::trace::value_to_stablehlo_type(&value).unwrap();
             assert!(crate::runtime::signature::check_shapes_match(std::slice::from_ref(&value), &[ty]).is_ok());

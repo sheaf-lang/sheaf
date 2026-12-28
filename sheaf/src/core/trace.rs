@@ -213,7 +213,8 @@ pub fn value_to_stablehlo_type(val: &Value) -> SheafResult<StableHLOType> {
             let shape: Vec<i64> = db.shape.iter().map(|&d| d as i64).collect();
             Ok(tensor_for_dtype(shape, db.dtype))
         }
-        Value::Nil => Ok(StableHLOType::scalar_f32()),
+        // nil is removed during specialization, so it takes no buffer.
+        Value::Nil => Ok(StableHLOType::Tuple(vec![], None)),
         _ => Err(SheafError::Compile {
             message: format!(
                 "unsupported type for JIT: {}",
@@ -335,6 +336,8 @@ fn extract_shape(val: &Value) -> Option<Vec<i64>> {
         Value::Tensor { data, .. } => Some(data.shape().iter().map(|&d| d as i64).collect()),
         Value::DeviceBuffer(db) => Some(db.shape.iter().map(|&d| d as i64).collect()),
         Value::Float(_) | Value::Int(_) | Value::Bool(_) => Some(vec![]),
+        // Gives nil a slot in the layout so that specialization can find and replace it.
+        Value::Nil => Some(vec![]),
         _ => None,
     }
 }

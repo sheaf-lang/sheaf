@@ -205,6 +205,22 @@ sheaf_program_test(
 )
 
 sheaf_program_test(
+    name = "regression_jit_nil",
+    jit_strict = True,
+    script = "jit_nil.shf",
+    size = "small",
+)
+
+sheaf_program_test(
+    name = "regression_jit_nil_metal",
+    device = "metal",
+    jit_strict = True,
+    script = "jit_nil.shf",
+    size = "small",
+    tags_extra = ["manual"],
+)
+
+sheaf_program_test(
     name = "regression_single_axis_indexing_metal",
     device = "metal",
     jit_strict = True,
@@ -248,6 +264,7 @@ test_suite(
         ":regression_hydra",
         ":regression_jit_buffer_cache",
         ":regression_jit_immutability",
+        ":regression_jit_nil",
         ":regression_jit_shape_destructure",
         ":regression_macros",
         ":regression_mlp",
