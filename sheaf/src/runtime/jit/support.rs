@@ -21,7 +21,6 @@ pub(super) fn inject_tuple_shapes(
                     && let Some(key) = key_names.get(i) {
                         shapes.insert(key.clone(), elem_ty.shape().to_vec());
                         inject_tuple_shapes(key, elem_ty, &child_indices, shapes);
-                        continue;
                     }
                 inject_tuple_shapes(param_name, elem_ty, &child_indices, shapes);
             }

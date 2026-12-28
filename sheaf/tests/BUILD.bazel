@@ -175,6 +175,22 @@ sheaf_program_test(
 )
 
 sheaf_program_test(
+    name = "regression_jit_shape_destructure",
+    jit_strict = True,
+    script = "jit_shape_destructure.shf",
+    size = "small",
+)
+
+sheaf_program_test(
+    name = "regression_jit_shape_destructure_metal",
+    device = "metal",
+    jit_strict = True,
+    script = "jit_shape_destructure.shf",
+    size = "small",
+    tags_extra = ["manual"],
+)
+
+sheaf_program_test(
     name = "regression_jit_immutability",
     jit_strict = True,
     script = "jit_immutability.shf",
@@ -232,6 +248,7 @@ test_suite(
         ":regression_hydra",
         ":regression_jit_buffer_cache",
         ":regression_jit_immutability",
+        ":regression_jit_shape_destructure",
         ":regression_macros",
         ":regression_mlp",
         ":regression_nanogpt",

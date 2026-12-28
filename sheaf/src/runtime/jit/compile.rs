@@ -291,7 +291,7 @@ impl JitCompiler {
         body = lower_inlined_gets(&body, &param_index_maps);
         body = static_inputs::apply(&body, &func_def.params, &static_inputs);
 
-        let param_shapes: HashMap<String, Vec<i64>> = func_def
+        let mut param_shapes: HashMap<String, Vec<i64>> = func_def
             .params
             .iter()
             .zip(signature.param_types.iter())
@@ -304,6 +304,9 @@ impl JitCompiler {
                 }
             })
             .collect();
+        for (param, ty) in func_def.params.iter().zip(signature.param_types.iter()) {
+            super::support::inject_tuple_shapes(param, ty, &[], &mut param_shapes);
+        }
         let filtered_constants = filter_constants_for_shape_positions(&constants, &body);
 
         let arity_err: std::cell::Cell<Option<SheafError>> = std::cell::Cell::new(None);

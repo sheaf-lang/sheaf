@@ -1,0 +1,54 @@
+(defn flatten-shape [x]
+  (let [dims (shape x)
+        [B T D] dims]
+    (reshape x [(* B T) D])))
+
+(defn split-heads-shape [x heads]
+  (let [[T C] (shape x)]
+    (reshape x [T heads (// C heads)])))
+
+(defn flatten-dictionary-shape [params]
+  (let [[B T D] (shape (get params :x))]
+    (reshape (get params :x) [(* B T) D])))
+
+(defn destructure-cast-values [x]
+  (let [[A B] (cast x :i32)]
+    (+ A B)))
+
+(defn attention-shape [q k v mask scale]
+  (let [[T H D] (shape q)
+        G (get (shape k) 1)
+        grouped (reshape q [T G (// H G) D])
+        scores (* (einsum "tgnd,sgd->gnts" grouped k) scale)
+        weights (softmax (where mask scores -1e9) :axis -1)]
+    (reshape (einsum "gnts,sgd->tgnd" weights v) [T H D])))
+
+(defn attention-explicit [q k v mask scale]
+  (let [T (get (shape q) 0)
+        H (get (shape q) 1)
+        D (get (shape q) 2)
+        G (get (shape k) 1)
+        grouped (reshape q [T G (// H G) D])
+        scores (* (einsum "tgnd,sgd->gnts" grouped k) scale)
+        weights (softmax (where mask scores -1e9) :axis -1)]
+    (reshape (einsum "gnts,sgd->tgnd" weights v) [T H D])))
+
+(let [x (reshape (float (arange 24)) [2 3 4])
+      split (split-heads-shape (reshape (float (arange 24)) [2 12]) 3)
+      dict-result (flatten-dictionary-shape {:x x})
+      q (reshape (/ (float (arange 2048)) 1000.0) [1 8 256])
+      k (reshape (/ (float (arange 131328)) 1000.0) [513 1 256])
+      v (reshape (/ (float (arange 131328)) 777.0) [513 1 256])
+      mask (reshape (- 1.0 (mod (float (arange 513)) 2.0)) [1 513])
+      attended (attention-shape q k v mask 1.0)
+      explicit (attention-explicit q k v mask 1.0)
+      cast-result (destructure-cast-values (tensor [1.5 2.5]))]
+  (do
+    (guard :shape [6 4] (flatten-shape x))
+    (guard :shape [2 3 4] split)
+    (guard :shape [6 4] dict-result)
+    (guard :shape [1 8 256] attended)
+    (guard :range [0.0 0.0001] (abs (- attended explicit)))
+    (guard :range [300.0 400.0] (sum attended))
+    (guard :range [2.9 3.1] cast-result)
+    true))

@@ -75,7 +75,7 @@ fn compiler_invocations(counter: &Path) -> usize {
 
 fn source(function_name: &str) -> String {
     format!(
-        "(defn {function_name} [x] (sum (+ x 1.0)))\n[({function_name} (zeros [2])) ({function_name} (zeros [3]))]\n"
+        "(defn {function_name} [x] (let [[B T D] (shape x)] (sum (reshape x [(* B T) D]))))\n[({function_name} (ones [2 3 4])) ({function_name} (ones [3 2 4])) ({function_name} (ones [2 3 4])) ({function_name} (ones [3 2 4]))]\n"
     )
 }
 
@@ -83,8 +83,8 @@ fn assert_variant_results(value: Value) {
     let Value::Tensor { data, .. } = value else {
         panic!("expected the two scalar results as a tensor");
     };
-    assert_eq!(data.shape(), &[2]);
-    assert_eq!(data.iter().copied().collect::<Vec<_>>(), vec![2.0, 3.0]);
+    assert_eq!(data.shape(), &[4]);
+    assert_eq!(data.iter().copied().collect::<Vec<_>>(), vec![24.0, 24.0, 24.0, 24.0]);
 }
 
 #[test]
@@ -125,7 +125,7 @@ fn reuses_polymorphic_jit_variants_across_independent_environments() {
     assert_eq!(
         compiler_invocations(&counter),
         2,
-        "environment A must compile exactly one VMFB for each shape variant"
+        "environment A must compile each destructured-shape variant exactly once"
     );
     let first_session = initialized_shared_session().expect("session initialized by environment A");
 
@@ -135,7 +135,7 @@ fn reuses_polymorphic_jit_variants_across_independent_environments() {
     assert_eq!(
         compiler_invocations(&counter),
         invocations_after_first_environment,
-        "environment B must reuse both cached variants without iree-compile"
+        "environment B must reuse both destructured-shape variants without iree-compile"
     );
 
     let second_session = initialized_shared_session().expect("shared session reused by environment B");

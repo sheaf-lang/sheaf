@@ -200,11 +200,48 @@ fn is_pair_result(expr: &CompiledExpr) -> bool {
         CompiledExpr::FunctionCall { name, args, .. } if name == "top_k" && args.len() == 2)
 }
 
+fn static_i32_vector_elements(expr: &CompiledExpr) -> Option<&[CompiledExpr]> {
+    let CompiledExpr::FunctionCall { name, args, .. } = expr else { return None };
+    if name != "cast"
+        || args.len() != 2
+        || !matches!(args.get(1), Some(CompiledExpr::Keyword(dtype)) if dtype == "i32")
+    {
+        return None;
+    }
+    let Some(CompiledExpr::Vector(elements)) = args.first() else { return None };
+    elements.iter().all(|element| matches!(element,
+        CompiledExpr::Integer(value) if i32::try_from(*value).is_ok()
+    )).then_some(elements)
+}
+
+fn static_vector_length(
+    expr: &CompiledExpr,
+    symbol_types: &HashMap<String, StableHLOType>,
+) -> Option<usize> {
+    match expr {
+        CompiledExpr::Vector(elements) => Some(elements.len()),
+        CompiledExpr::FunctionCall { name, args, .. }
+            if name == "cast" && args.len() == 2 =>
+        {
+            match args.first()? {
+                CompiledExpr::Vector(elements) => Some(elements.len()),
+                CompiledExpr::Symbol(name) => symbol_types.get(name).and_then(|ty| {
+                    let shape = ty.shape();
+                    if shape.len() == 1 { usize::try_from(shape[0]).ok() } else { None }
+                }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Classify a destructuring source.
 enum DestructKind {
     Tuple,
     Tensor1D,
     Vector1D, // literal Vector of scalars
+    SafeI32Vector,
     Unknown,
 }
 
@@ -214,6 +251,13 @@ fn kind_of(expr: &CompiledExpr, symbol_types: &HashMap<String, StableHLOType>) -
         expr if random_split_length(expr).is_some() => DestructKind::Tuple,
         expr if is_pair_result(expr) => DestructKind::Tuple,
         CompiledExpr::Vector(_) => DestructKind::Vector1D,
+        expr if static_i32_vector_elements(expr).is_some() => DestructKind::SafeI32Vector,
+        CompiledExpr::FunctionCall { name, args, .. }
+            if name == "cast" && args.len() == 2
+                && static_vector_length(expr, symbol_types).is_some() =>
+        {
+            DestructKind::Tensor1D
+        }
         CompiledExpr::Let { body, .. } => kind_of(body, symbol_types),
         CompiledExpr::Do(exprs) => exprs
             .last()
@@ -252,7 +296,9 @@ fn static_length_with_types(
     symbol_types: &HashMap<String, StableHLOType>,
 ) -> Option<usize> {
     match expr {
-        CompiledExpr::Vector(elems) => Some(elems.len()),
+        expr if static_vector_length(expr, symbol_types).is_some() => {
+            static_vector_length(expr, symbol_types)
+        }
         CompiledExpr::Tuple(elems) => Some(elems.len()),
         expr if random_split_length(expr).is_some() => random_split_length(expr),
         expr if is_pair_result(expr) => Some(2),
@@ -343,6 +389,8 @@ pub fn desugar_destructuring_lets(
                             });
                         }
 
+                        let static_elements = static_i32_vector_elements(&value)
+                            .map(<[CompiledExpr]>::to_vec);
                         new_bindings.push((BindingPattern::Simple(tmp.clone()), value));
                         for (i, name) in names.into_iter().enumerate() {
                             let extraction = match kind {
@@ -350,16 +398,22 @@ pub fn desugar_destructuring_lets(
                                     param: tmp.clone(),
                                     indices: vec![i],
                                 },
-                                DestructKind::Vector1D | DestructKind::Tensor1D => {
-                                    CompiledExpr::FunctionCall {
-                                        name: "get".to_string(),
-                                        args: vec![
-                                            CompiledExpr::Symbol(tmp.clone()),
-                                            CompiledExpr::Integer(i as i64),
-                                        ],
-                                        loc: None,
-                                    }
-                                }
+                                DestructKind::Vector1D | DestructKind::Tensor1D => CompiledExpr::FunctionCall {
+                                    name: "get".to_string(),
+                                    args: vec![
+                                        CompiledExpr::Symbol(tmp.clone()),
+                                        CompiledExpr::Integer(i as i64),
+                                    ],
+                                    loc: None,
+                                },
+                                DestructKind::SafeI32Vector => static_elements
+                                    .as_ref()
+                                    .and_then(|elements| elements.get(i))
+                                    .cloned()
+                                    .ok_or_else(|| SheafError::InvalidSourceForm {
+                                        message: "static shape element is unavailable".to_string(),
+                                        location: crate::core::error::SourceLocation::unknown(),
+                                    })?,
                                 DestructKind::Unknown => {
                                     return Err(SheafError::CompilerUnsupported {
                                         construct: Construct::Form(LanguageForm::Destructuring),
@@ -458,6 +512,41 @@ mod tests {
     use super::desugar_destructuring_lets;
     use crate::core::expr::{BindingPattern, CompiledExpr};
     use std::collections::HashMap;
+
+    #[test]
+    fn destructures_a_statically_cast_shape_vector() {
+        let source = CompiledExpr::FunctionCall {
+            name: "cast".to_string(),
+            args: vec![
+                CompiledExpr::Vector(vec![
+                    CompiledExpr::Integer(3),
+                    CompiledExpr::Integer(5),
+                    CompiledExpr::Integer(7),
+                ]),
+                CompiledExpr::Keyword("i32".to_string()),
+            ],
+            loc: None,
+        };
+        let expr = CompiledExpr::Let {
+            bindings: vec![(
+                BindingPattern::Destructure(vec![
+                    BindingPattern::Simple("b".to_string()),
+                    BindingPattern::Simple("t".to_string()),
+                    BindingPattern::Simple("d".to_string()),
+                ]),
+                source,
+            )],
+            body: Box::new(CompiledExpr::Symbol("d".to_string())),
+        };
+
+        let CompiledExpr::Let { bindings, .. } =
+            desugar_destructuring_lets(expr, &HashMap::new()).unwrap()
+        else {
+            panic!("destructuring should remain a let");
+        };
+        assert_eq!(bindings.len(), 4);
+        assert!(matches!(&bindings[2].1, CompiledExpr::Integer(5)));
+    }
 
     #[test]
     fn destructures_a_tuple_returned_through_a_let() {

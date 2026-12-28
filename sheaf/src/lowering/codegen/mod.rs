@@ -293,7 +293,7 @@ impl<'a> CodeGenerator<'a> {
                         let a = self.try_const_eval(&args[0])?;
                         Some(-a)
                     }
-                    "+" | "-" | "*" | "/" if args.len() == 2 => {
+                    "+" | "-" | "*" | "/" | "//" if args.len() == 2 => {
                         let a = self.try_const_eval(&args[0])?;
                         let b = self.try_const_eval(&args[1])?;
                         Some(match name.as_str() {
@@ -301,6 +301,7 @@ impl<'a> CodeGenerator<'a> {
                             "-" => a - b,
                             "*" => a * b,
                             "/" => a / b,
+                            "//" => (a / b).floor(),
                             _ => return None,
                         })
                     }
@@ -651,6 +652,14 @@ impl<'a> CodeGenerator<'a> {
                 }
             }
             other => {
+                if let Some(value) = self.try_const_eval(other)
+                    && value.is_finite()
+                    && value.fract() == 0.0
+                    && value >= i64::MIN as f64
+                    && value <= i64::MAX as f64
+                {
+                    return Ok(value as i64);
+                }
                 let (register, _) = self.generate(other)?;
                 self.known_integers.get(&register).copied().ok_or_else(|| SheafError::Compile {
                     message: "shape dimension must be a constant integer".to_string(),
