@@ -191,6 +191,22 @@ sheaf_program_test(
 )
 
 sheaf_program_test(
+    name = "regression_stdlib_attention",
+    jit_strict = True,
+    script = "stdlib_attention.shf",
+    size = "small",
+)
+
+sheaf_program_test(
+    name = "regression_stdlib_attention_metal",
+    device = "metal",
+    jit_strict = True,
+    script = "stdlib_attention.shf",
+    size = "small",
+    tags_extra = ["manual"],
+)
+
+sheaf_program_test(
     name = "regression_jit_immutability",
     jit_strict = True,
     script = "jit_immutability.shf",
@@ -225,6 +241,22 @@ sheaf_program_test(
     device = "metal",
     jit_strict = True,
     script = "jit_metal_indexing.shf",
+    size = "small",
+    tags_extra = ["manual"],
+)
+
+sheaf_program_test(
+    name = "regression_stdlib_nn",
+    jit_strict = True,
+    script = "stdlib_nn.shf",
+    size = "small",
+)
+
+sheaf_program_test(
+    name = "regression_stdlib_nn_metal",
+    device = "metal",
+    jit_strict = True,
+    script = "stdlib_nn.shf",
     size = "small",
     tags_extra = ["manual"],
 )
@@ -271,6 +303,8 @@ test_suite(
         ":regression_nanogpt",
         ":nanogpt_state_tests",
         ":regression_runtime_dtypes",
+        ":regression_stdlib_attention",
+        ":regression_stdlib_nn",
         ":interpreter_tests",
         ":legacy_aot_tests",
         ":mem_attribution",

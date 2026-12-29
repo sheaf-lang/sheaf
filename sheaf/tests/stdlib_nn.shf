@@ -1,0 +1,52 @@
+;; Numerical checks for the RMS norm and projection helpers in lib/nn.shf.
+
+(defn check-close [actual expected]
+  (guard :range [0.0 0.00002]
+    (tensor [(float (max (abs (- actual expected))))])))
+
+(let [x (tensor [[1.0 2.0 4.0] [2.0 -1.0 0.5]])
+      w-f16 (cast (tensor [[1.0 2.0 3.0] [4.0 5.0 6.0] [-2.0 0.25 1.0] [0.5 -3.0 2.0]]) :f16)
+      w-f32 (tensor [[1.0 2.0 3.0] [4.0 5.0 6.0] [-2.0 0.25 1.0] [0.5 -3.0 2.0]])
+      scale-f16 (cast (tensor [2.0 0.5 -1.0]) :f16)
+      x3 (tensor [[[1.0 2.0 3.0] [2.0 -1.0 0.5]] [[3.0 0.0 2.0] [-2.0 1.0 4.0]]])
+      scale3 (tensor [[1.0 2.0 3.0 4.0] [5.0 6.0 7.0 8.0] [9.0 10.0 11.0 12.0]])
+      scale3-f16 (cast scale3 :f16)
+      x-axis (tensor [[[1.0 2.0 3.0 4.0] [2.0 3.0 4.0 5.0] [3.0 4.0 5.0 6.0]] [[-1.0 -2.0 -3.0 -4.0] [-2.0 -3.0 -4.0 -5.0] [-3.0 -4.0 -5.0 -6.0]]])
+      expected-projected (tensor [[17.0 38.0 2.5 2.5] [1.5 6.0 -3.75 5.0]])
+      expected-projected3 (tensor [[[14.0 32.0 1.5 0.5] [1.5 6.0 -3.75 5.0]] [[9.0 24.0 -4.0 5.5] [12.0 21.0 8.25 4.0]]])
+      expected-axis-normalized (tensor [[[1.0 1.0 1.0 1.0] [1.0 1.0 1.0 1.0] [1.0 1.0 1.0 1.0]] [[-1.0 -1.0 -1.0 -1.0] [-1.0 -1.0 -1.0 -1.0] [-1.0 -1.0 -1.0 -1.0]]])
+      expected-axis-scaled (tensor [[[1.0 2.0 3.0 4.0] [5.0 6.0 7.0 8.0] [9.0 10.0 11.0 12.0]] [[-1.0 -2.0 -3.0 -4.0] [-5.0 -6.0 -7.0 -8.0] [-9.0 -10.0 -11.0 -12.0]]])
+      projected (project-f32 x w-f16)
+      projected-f32 (project-f32 x w-f32)
+      projected3-f16 (project-f32 x3 w-f16)
+      projected3-f32 (project-f32 x3 w-f32)
+      plain (rms-normalize x -1 1e-6)
+      scaled (scaled-rms-norm x scale-f16 -1 1e-6)
+      epsilon-large (rms-normalize x 0 100.0)
+      axis-normalized (rms-normalize x-axis 0 0.0)
+      axis-scaled (scaled-rms-norm x-axis scale3-f16 0 0.0)]
+  (do
+    (check-close projected expected-projected)
+    (check-close projected-f32 expected-projected)
+    (check-close projected3-f16 expected-projected3)
+    (check-close projected3-f32 expected-projected3)
+    (check-close plain (tensor [[0.37796444 0.7559289 1.5118577] [1.5118575 -0.75592875 0.37796438]]))
+    (check-close scaled (tensor [[0.7559289 0.37796444 -1.5118577] [3.023715 -0.37796438 -0.37796438]]))
+    (check-close epsilon-large (tensor [[0.09877296 0.19754592 0.38467762] [0.19754592 -0.09877296 0.048084702]]))
+    (check-close axis-normalized expected-axis-normalized)
+    (check-close axis-scaled expected-axis-scaled)
+    true))
+
+(let [;; 1.0003 is not representable in F16, so x must stay in F32.
+      x-f32 (tensor [[1.0003 1.0 -1.0]])
+      w-f16 (cast (tensor [[1.0 1.0 1.0]
+                           [1.0 0.0 0.0]]) :f16)
+      ;; Each column is [c, -c], so the normalized values are +/-1.
+      compatible-x (tensor [[100.0 200.0 300.0] [-100.0 -200.0 -300.0]])
+      p {:gamma [2.0 0.5 -1.0] :beta [0.3 -0.4 0.8]}
+      projected (project-f32 x-f32 w-f16)
+      compatible (rms-norm compatible-x p 0)]
+  (do
+    (check-close projected (tensor [[1.0003 1.0003]]))
+    (check-close compatible (tensor [[2.3 0.1 -0.2] [-1.7 -0.9 1.8]]))
+    true))

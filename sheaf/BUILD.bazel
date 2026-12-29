@@ -41,6 +41,7 @@ rust_library(
         "//sheaf/lib:misc.shf",
         "//sheaf/lib:nn.shf",
         "//sheaf/lib:optim.shf",
+        "//sheaf/lib:attention.shf",
     ],
     crate_name = "sheaf_compiler",
     edition = crate_edition(),

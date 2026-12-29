@@ -1,0 +1,151 @@
+;; Numerical checks for lib/attention.shf.
+
+(defn max-error [a b]
+  (max (abs (- a b))))
+
+(defn as-float [mask]
+  (where mask 1.0 0.0))
+
+;; Head 0 rotates a unit vector in pair 0 and (0, 2) in pair 1.
+;; Head 1 rotates a unit vector in pair 1.
+;; Pairs 2 and 3 carry values that must pass through untouched.
+(def rope-input
+  (tensor [[[1.0 0.0 3.0 4.0 0.0 2.0 5.0 6.0] [0.0 1.0 7.0 8.0 0.0 0.0 9.0 10.0]]
+           [[1.0 0.0 3.0 4.0 0.0 2.0 5.0 6.0] [0.0 1.0 7.0 8.0 0.0 0.0 9.0 10.0]]
+           [[1.0 0.0 3.0 4.0 0.0 2.0 5.0 6.0] [0.0 1.0 7.0 8.0 0.0 0.0 9.0 10.0]]]))
+
+;; Positions 0, 1 and 5 with frequencies [1, 0.1, 0, 0].
+(def rope-expected
+  (tensor [[[1.0 0.0 3.0 4.0 0.0 2.0 5.0 6.0]
+            [0.0 1.0 7.0 8.0 0.0 0.0 9.0 10.0]]
+           [[0.5403023 -0.1996668 3.0 4.0 0.8414710 1.9900083 5.0 6.0]
+            [0.0 0.9950042 7.0 8.0 0.0 0.0998334 9.0 10.0]]
+           [[0.2836622 -0.9588511 3.0 4.0 -0.9589243 1.7551651 5.0 6.0]
+            [0.0 0.8775826 7.0 8.0 0.0 0.4794255 9.0 10.0]]]))
+
+(def window-3-expected
+  (tensor [[1.0 0.0 0.0 0.0 0.0 0.0]
+           [1.0 1.0 0.0 0.0 0.0 0.0]
+           [1.0 1.0 1.0 0.0 0.0 0.0]
+           [0.0 1.0 1.0 1.0 0.0 0.0]
+           [0.0 0.0 1.0 1.0 1.0 0.0]
+           [0.0 0.0 0.0 1.0 1.0 1.0]]))
+
+(let [;; heads
+      x (reshape (float (arange 24)) [2 12])
+      split (split-heads x 3)
+
+      ;; frequencies and rotation
+      partial (rope-frequencies 8 10000.0 2)
+      full (rope-frequencies 8 10000.0 4)
+      rotated (rope rope-input (tensor [0.0 1.0 5.0]) partial)
+      rotated-int (rope rope-input (tensor [0 1 5]) partial)
+
+      ;; masks, with keys out of order and an empty slot
+      query (tensor [5.0 6.0])
+      keys (tensor [7.0 2.0 5.0 -1.0])
+      steps (float (arange 6))
+
+      ;; zero queries give uniform weights over the visible keys
+      masked (grouped-attention
+               (zeros [3 1 2])
+               (reshape (float (arange 8)) [4 1 2])
+               (tensor [[[1.0 0.0 0.0]] [[0.0 2.0 0.0]]
+                        [[0.0 0.0 4.0]] [[8.0 8.0 8.0]]])
+               (> (tensor [[1.0 0.0 1.0 0.0]
+                           [0.0 1.0 1.0 1.0]
+                           [1.0 0.0 0.0 1.0]]) 0.5)
+               1.0)
+
+      ;; raw scores (2 ln 3, 0) with Dk = 4
+      scale-q (tensor [[[1.0 0.0 0.0 0.0]]])
+      scale-k (tensor [[[(* 2.0 (log 3.0)) 0.0 0.0 0.0]] [[0.0 0.0 0.0 0.0]]])
+      scale-v (tensor [[[4.0]] [[8.0]]])
+      all-visible (> (ones [1 2]) 0.5)
+
+      ;; H = 4, G = 2. Group 0 favours key 0 and group 1 favours key 1.
+      ;; Heads 1 and 3 double their scores.
+      two-groups (grouped-attention
+                   (tensor [[[1.0] [2.0] [1.0] [2.0]]])
+                   (tensor [[[(log 3.0)] [0.0]] [[0.0] [(log 3.0)]]])
+                   (tensor [[[10.0] [100.0]] [[20.0] [200.0]]])
+                   all-visible
+                   1.0)
+
+      ;; H = 6, G = 3. Group g favours key g, and v[s, g] = s + 1 + 10g.
+      three-groups (grouped-attention
+                     (ones [1 6 1])
+                     (tensor [[[(log 3.0)] [0.0] [0.0]]
+                              [[0.0] [(log 3.0)] [0.0]]
+                              [[0.0] [0.0] [(log 3.0)]]])
+                     (tensor [[[1.0] [11.0] [21.0]]
+                              [[2.0] [12.0] [22.0]]
+                              [[3.0] [13.0] [23.0]]])
+                     (> (ones [1 3]) 0.5)
+                     1.0)
+
+      ;; Query 0 sees key 0 only, query 1 sees no key.
+      blind (grouped-attention (tensor [[[1.0 0.0 0.0 0.0]] [[1.0 0.0 0.0 0.0]]])
+                               scale-k scale-v
+                               (> (tensor [[1.0 0.0] [0.0 0.0]]) 0.5) 1.0)]
+  (do
+    ;; split-heads and merge-heads
+    (guard :shape [2 3 4] split)
+    (guard :range [0.0 0.0]
+           (max-error split (reshape (float (arange 24)) [2 3 4])))
+    (guard :range [0.0 0.0] (max-error (merge-heads split) x))
+
+    ;; rope-frequencies
+    (guard :range [0.0 1e-6] (max-error partial (tensor [1.0 0.1 0.0 0.0])))
+    (guard :range [0.0 1e-6]
+           (max-error full (tensor [1.0 0.1 0.01 0.001])))
+
+    ;; partial rotation
+    (guard :shape [3 2 8] rotated)
+    (guard :range [0.0 1e-5] (max-error rotated rope-expected))
+    (guard :range [0.0 0.0] (max-error rotated rotated-int))
+    (guard :range [0.0 0.0]
+           (max-error (slice rotated 2 4 :axis -1) (slice rope-input 2 4 :axis -1)))
+    (guard :range [0.0 0.0]
+           (max-error (slice rotated 6 8 :axis -1) (slice rope-input 6 8 :axis -1)))
+
+    ;; causal masks
+    (guard :range [0.0 0.0]
+           (max-error (as-float (causal-position-mask query keys nil))
+                      (tensor [[0.0 1.0 1.0 0.0] [0.0 1.0 1.0 0.0]])))
+    (guard :range [0.0 0.0]
+           (max-error (as-float (causal-position-mask query keys 4))
+                      (tensor [[0.0 1.0 1.0 0.0] [0.0 0.0 1.0 0.0]])))
+    (guard :range [0.0 0.0]
+           (max-error (as-float (causal-position-mask steps steps 3)) window-3-expected))
+    (guard :range [21.0 21.0] (sum (as-float (causal-position-mask steps steps nil))))
+
+    ;; non-trivial mask, Dv differs from Dk
+    (guard :shape [3 1 3] masked)
+    (guard :range [0.0 1e-5]
+           (max-error masked
+                      (tensor [[[0.5 0.0 2.0]]
+                               [[2.6666667 3.3333333 4.0]]
+                               [[4.5 4.0 4.0]]])))
+
+    ;; softmax weights (3/4, 1/4) at scale 0.5, (9/10, 1/10) at scale 1
+    (guard :range [0.0 1e-5]
+           (max-error (grouped-attention scale-q scale-k scale-v all-visible 0.5)
+                      (tensor [[[5.0]]])))
+    (guard :range [0.0 1e-5]
+           (max-error (grouped-attention scale-q scale-k scale-v all-visible 1.0)
+                      (tensor [[[4.4]]])))
+
+    ;; distinct key/value groups
+    (guard :shape [1 4 1] two-groups)
+    (guard :range [0.0 1e-4]
+           (max-error two-groups (tensor [[[12.5] [11.0] [175.0] [190.0]]])))
+    (guard :shape [1 6 1] three-groups)
+    (guard :range [0.0 1e-4]
+           (max-error three-groups
+                      (tensor [[[1.6] [1.6] [12.0] [12.0] [22.4] [22.4]]])))
+
+    ;; fully masked row gives zeros
+    (guard :shape [2 1 1] blind)
+    (guard :range [0.0 1e-5] (max-error blind (tensor [[[4.0]] [[0.0]]])))
+    true))

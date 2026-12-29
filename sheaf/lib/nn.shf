@@ -72,6 +72,17 @@
   (+ (@ x w) b))
 
 
+(defn rms-normalize [x axis eps]
+  (/ x (sqrt (+ (mean (* x x) :axis axis :keepdims) eps))))
+
+(defn scaled-rms-norm [x scale axis eps]
+  (* (rms-normalize x axis eps) (cast scale :f32)))
+
+(defn project-f32 [x w]
+  ;; w is [out, in]. Computes in F32 whatever the storage dtype of w.
+  (@ x (transpose (cast w :f32))))
+
+
 ;; Weight initializers use the (init key shape) convention.
 
 (defn xavier-uniform [key shape]

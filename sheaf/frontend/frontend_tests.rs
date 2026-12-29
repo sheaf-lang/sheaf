@@ -8,6 +8,7 @@ const STDLIB: &[(&str, &str)] = &[
     ("misc.shf", include_str!("../lib/misc.shf")),
     ("nn.shf", include_str!("../lib/nn.shf")),
     ("optim.shf", include_str!("../lib/optim.shf")),
+    ("attention.shf", include_str!("../lib/attention.shf")),
 ];
 
 #[test]

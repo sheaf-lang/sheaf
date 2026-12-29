@@ -32,6 +32,7 @@ use std::collections::BTreeMap;
 fn is_stdlib_location(loc: &crate::core::ast::SourceLocation) -> bool {
     let f = loc.filename.as_ref();
     f.ends_with("nn.shf") || f.ends_with("optim.shf") || f.ends_with("macros.shf") || f.ends_with("misc.shf")
+        || f.ends_with("attention.shf")
 }
 
 pub fn eval(expr: &CompiledExpr, env: &mut Env) -> Result<Value, SheafError> {

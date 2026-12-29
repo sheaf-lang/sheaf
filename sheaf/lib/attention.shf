@@ -1,0 +1,105 @@
+;; Attention and rotary position embeddings.
+;;
+;; These functions work on one sequence at a time. Tensors are [T, H, D]:
+;; T tokens, H heads and D values per head.
+;; To process a batch, wrap the call in vmap.
+;;
+;; An attention layer usually calls them in this order: split-heads,
+;; rope on q and k, causal-position-mask, grouped-attention, merge-heads.
+
+;; [T, H*D] -> [T, H, D]
+(defn split-heads [x heads]
+  (let [[T C] (shape x)]
+    (reshape x [T heads (// C heads)])))
+
+;; [T, H, D] -> [T, H*D]
+(defn merge-heads [x]
+  (let [[T H D] (shape x)]
+    (reshape x [T (* H D)])))
+
+
+;; Rotary position embeddings (RoPE).
+;;
+;; Encodes the position of each token by rotating its vector.
+;; Apply it to q and k before attention.
+;;
+;; x contains T tokens, each with H heads of size D.
+;; positions gives the position of each token.
+;; frequencies comes from rope-frequencies.
+;;
+;; Value i is rotated together with value i + D/2, as in the Hugging Face
+;; Llama and Gemma checkpoints.
+;;
+;; Returns a tensor with the same shape as x.
+(defn rope [x positions frequencies]
+  (let [D (last (shape x))
+        half (// D 2)
+        angles (reshape (* (reshape (float positions) [-1 1]) frequencies)
+                        [(len x) 1 -1])
+        s (sin angles)
+        c (cos angles)
+        a (slice x 0 half :axis -1)
+        b (slice x half D :axis -1)]
+    (concat (- (* a c) (* b s)) (+ (* b c) (* a s)) :axis -1)))
+
+
+;; Frequencies for rope.
+;;
+;; dim is the head size, and theta is the base set by the model, often 10000.
+;; Returns one frequency per pair of values, so dim / 2 in total.
+;;
+;; Only the first rotated-pairs pairs are rotated, the others are left as is.
+;; Pass dim / 2 to rotate all of them. Some models rotate only part of
+;; each head.
+;;
+;; The frequencies are computed from the full head size, so the rotated
+;; pairs turn at the same speed as in a fully rotated head.
+(defn rope-frequencies [dim theta rotated-pairs]
+  (let [pairs (// dim 2)
+        i (float (arange pairs))
+        f (exp (* i (/ (- (log theta)) pairs)))]
+    (where (< i rotated-pairs) f 0.0)))
+
+
+;; Causal mask for grouped-attention.
+;;
+;; query-positions and key-positions give the position of each query
+;; and each key. Returns a boolean [T, S] mask.
+;;
+;; Each query can see its own position and all previous positions.
+;; An optional window limits how many previous keys it can see,
+;; including its own. Pass nil for no limit.
+;; Negative key positions are treated as empty cache slots.
+(defn causal-position-mask [query-positions key-positions window]
+  (let [p (reshape query-positions [-1 1])
+        k (reshape key-positions [1 -1])
+        causal (where (>= k 0.0) (<= k p) false)]
+    (if window
+      (where causal (< (- p k) window) false)
+      causal)))
+
+
+;; Grouped-query attention.
+;;
+;; q contains T queries, each with H heads.
+;; k and v contain S keys and values, each with G heads.
+;; H must be divisible by G.
+;;
+;; Each group of query heads shares one key/value head.
+;; G = H: standard multi-head attention.
+;; G = 1: multi-query attention.
+;;
+;; mask specifies which keys each query can attend to.
+;; scale multiplies the attention scores, usually 1 / sqrt(Dk),
+;; where Dk is the size of a query head.
+;;
+;; Returns one output per query head: [T, H, Dv].
+;; Queries with no available keys return zeros.
+(defn grouped-attention [q k v mask scale]
+  (let [[T H Dk] (shape q)
+        G (get (shape k) 1)
+        Dv (get (shape v) 2)
+        grouped (reshape q [T G (// H G) Dk])
+        scores (* (einsum "tgnd,sgd->gnts" grouped k) scale)
+        weights (where mask (softmax (where mask scores -1e9)) 0.0)]
+    (reshape (einsum "gnts,sgd->tgnd" weights v) [T H Dv])))
