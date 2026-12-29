@@ -7,6 +7,14 @@
   (let [[T C] (shape x)]
     (reshape x [T heads (// C heads)])))
 
+(defn same-shape [x]
+  (let [[rows cols] (shape x)]
+    (reshape x [rows cols])))
+
+(defn repro [x]
+  (let [[rows cols] (shape (same-shape x))]
+    (reshape x [cols rows])))
+
 (defn flatten-dictionary-shape [params]
   (let [[B T D] (shape (get params :x))]
     (reshape (get params :x) [(* B T) D])))
@@ -35,6 +43,7 @@
 
 (let [x (reshape (float (arange 24)) [2 3 4])
       split (split-heads-shape (reshape (float (arange 24)) [2 12]) 3)
+      composed (repro (reshape (arange 6) [2 3]))
       dict-result (flatten-dictionary-shape {:x x})
       q (reshape (/ (float (arange 2048)) 1000.0) [1 8 256])
       k (reshape (/ (float (arange 131328)) 1000.0) [513 1 256])
@@ -46,6 +55,8 @@
   (do
     (guard :shape [6 4] (flatten-shape x))
     (guard :shape [2 3 4] split)
+    (guard :shape [3 2] composed)
+    (guard :range [0.0 0.0] (- composed (tensor [[0.0 1.0] [2.0 3.0] [4.0 5.0]])))
     (guard :shape [6 4] dict-result)
     (guard :shape [1 8 256] attended)
     (guard :range [0.0 0.0001] (abs (- attended explicit)))

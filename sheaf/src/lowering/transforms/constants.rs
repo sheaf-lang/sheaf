@@ -222,6 +222,16 @@ fn resolve_constants_rec(
                         }
                     }
                 }
+                if let BindingPattern::Destructure(names) = k
+                    && let Some(elements) = super::tuples::static_i32_vector_elements(&resolved)
+                    && elements.len() == names.len()
+                {
+                    for (pattern, element) in names.iter().zip(elements) {
+                        if let BindingPattern::Simple(name) = pattern {
+                            scoped_locals.insert(name.clone(), element.clone());
+                        }
+                    }
+                }
                 if let BindingPattern::Simple(k_str) = k
                     && let Some(sh) = try_infer_sequence_element_shape(
                         &resolved,

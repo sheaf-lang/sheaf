@@ -200,7 +200,7 @@ fn is_pair_result(expr: &CompiledExpr) -> bool {
         CompiledExpr::FunctionCall { name, args, .. } if name == "top_k" && args.len() == 2)
 }
 
-fn static_i32_vector_elements(expr: &CompiledExpr) -> Option<&[CompiledExpr]> {
+pub(super) fn static_i32_vector_elements(expr: &CompiledExpr) -> Option<&[CompiledExpr]> {
     let CompiledExpr::FunctionCall { name, args, .. } = expr else { return None };
     if name != "cast"
         || args.len() != 2

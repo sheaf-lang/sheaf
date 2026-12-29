@@ -1275,6 +1275,36 @@ mod cache_key_tests {
     }
 
     #[test]
+    fn nested_shape_destructure_arity_mismatch_is_a_sheaf_error() {
+        let source = r#"
+            (defn same-shape [x]
+              (let [[rows cols] (shape x)]
+                (reshape x [rows cols])))
+            (defn bad [x]
+              (let [[a b] (shape (same-shape x))]
+                (reshape x [b a])))
+        "#;
+        let outcome = compile_jit_case(
+            source, "bad", &[tensor_f32(vec![2, 3, 4], 0.0)],
+        );
+        let diagnostic = match outcome {
+            JitCompileOutcome::Failed(diagnostic) => diagnostic,
+            other => panic!("invalid destructuring must not compile or fall back: {other:?}"),
+        };
+        let error = match &diagnostic {
+            JitDiagnostic::Unsupported(_, Some(error)) => error.as_ref(),
+            JitDiagnostic::UserError(error) => error,
+            other => panic!("expected a Sheaf diagnostic, got {other:?}"),
+        };
+        assert!(
+            error.short_message().contains(
+                "Destructuring arity mismatch: pattern has 2 names, source has 3 elements"
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn indexed_parameter_shape_compiles() {
         for index in [0, -2] {
             let source = format!(
