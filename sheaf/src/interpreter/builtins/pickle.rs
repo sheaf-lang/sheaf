@@ -61,7 +61,8 @@ fn write_value(value: &Value, out: &mut Vec<u8>) -> Result<(), SheafError> {
         }
         Value::Tensor { data, dtype } => write_array(data, *dtype, out)?,
         Value::DeviceBuffer(_) => write_value(&value.ensure_host()?, out)?,
-        Value::Function { .. } | Value::BuiltinFn { .. } | Value::Slice { .. } | Value::ArrayFile(_) => {
+        Value::Function { .. } | Value::BuiltinFn { .. } | Value::Slice { .. } | Value::ArrayFile(_)
+        | Value::Tokenizer(_) => {
             return Err(runtime_error(format!("pickle: cannot serialize {}", value.type_name())));
         }
     }

@@ -689,7 +689,7 @@ pub(crate) fn uses_kwargs(name: &str) -> bool {
         | "min" | "max" | "argmax" | "argmin" | "concat"
         | "leaky-relu" | "celu" | "var" | "normalize"
         | "range" | "tensor-split" | "slice" | "sort"
-        | "print" | "choice" | "flip"
+        | "print" | "choice" | "flip" | "tokenize" | "detokenize"
     )
 }
 

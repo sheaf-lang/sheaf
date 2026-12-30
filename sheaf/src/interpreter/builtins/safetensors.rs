@@ -685,7 +685,7 @@ fn flatten_into(
             Ok(())
         }
         Value::String(_) | Value::Keyword(_) | Value::Nil | Value::Function { .. } | Value::BuiltinFn { .. }
-        | Value::Slice { .. } | Value::ArrayFile(_) => {
+        | Value::Slice { .. } | Value::ArrayFile(_) | Value::Tokenizer(_) => {
             Err(runtime_error(format!(
                 "safetensors: cannot serialize {} (only tensors and nested dicts/lists)",
                 value.type_name()

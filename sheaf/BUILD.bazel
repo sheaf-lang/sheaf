@@ -48,6 +48,8 @@ rust_library(
     link_deps = [
         "//bazel:platform_runtime_libs",
         "@iree//runtime/src/iree/runtime",
+        "@iree//runtime/src/iree/tokenizer",
+        "@iree//runtime/src/iree/tokenizer/format/huggingface:tokenizer_json",
     ] + select({
         "@platforms//os:macos": ["@iree//runtime/src/iree/hal/utils:caching_allocator"],
         "//conditions:default": [],

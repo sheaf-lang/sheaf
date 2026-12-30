@@ -16,6 +16,7 @@ pub(crate) use tensor_create::cast_like;
 mod collections;
 mod io;
 mod random;
+mod text;
 mod losses;
 
 use crate::core::error::SheafError;
@@ -41,6 +42,7 @@ pub fn register_builtins(env: &mut Env) {
     tensor_create::register(env);
     collections::register(env);
     io::register(env);
+    text::register(env);
     random::register(env);
     losses::register(env);
     register_native_builtin(env, OpId::StopGradient, builtin_stop_gradient);

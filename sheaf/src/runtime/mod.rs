@@ -19,6 +19,8 @@ pub mod iree_session;
 pub mod jit;
 #[cfg(iree_runtime)]
 pub mod toolchain;
+#[cfg(iree_runtime)]
+pub mod tokenizer;
 #[cfg(all(iree_runtime, iree_metal_pool))]
 mod metal_allocator;
 

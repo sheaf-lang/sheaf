@@ -541,7 +541,7 @@ fn value_to_json(val: &Value) -> Result<serde_json::Value, crate::core::error::S
         Value::Function { .. } | Value::BuiltinFn { .. } => {
             Err(runtime_error("io save: cannot serialize functions"))
         }
-        Value::Slice { .. } | Value::ArrayFile(_) => {
+        Value::Slice { .. } | Value::ArrayFile(_) | Value::Tokenizer(_) => {
             Err(runtime_error(format!("io save: cannot serialize {}", val.type_name())))
         }
     }

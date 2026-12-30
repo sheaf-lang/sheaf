@@ -270,5 +270,6 @@ fn format_value(val: &Value, level: TraceLevel) -> String {
         }
         Value::Slice { start, end } => format!("{}:{}", start, end),
         Value::ArrayFile(array) => array.short_desc(),
+        Value::Tokenizer(_) => "tokenizer".to_string(),
     }
 }

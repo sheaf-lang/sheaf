@@ -6,7 +6,7 @@
 use crate::core::expr::CompiledExpr;
 use crate::lowering::walk::walk_expr;
 
-const EFFECTFUL_BUILTINS: &[&str] = &["print", "io"];
+const EFFECTFUL_BUILTINS: &[&str] = &["print", "io", "load-tokenizer"];
 
 pub const HOF_BUILTINS: &[&str] = &[
     "map", "filter", "sort",

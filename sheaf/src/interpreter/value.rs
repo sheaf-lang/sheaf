@@ -8,6 +8,7 @@ use crate::core::error::SheafError;
 use crate::interpreter::array_file::ArrayFile;
 pub use crate::core::dtype::ElementType as Dtype;
 use crate::runtime::iree_session::DeviceBufferInner;
+use crate::runtime::tokenizer::Tokenizer;
 use ndarray::{ArrayD, IxDyn};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -56,6 +57,8 @@ pub enum Value {
     Slice { start: i64, end: i64 },
     /// Array in a `.npy` or `.bin` file, read on demand by row.
     ArrayFile(Arc<ArrayFile>),
+    /// Text tokenizer from a `tokenizer.json` file.
+    Tokenizer(Rc<Tokenizer>),
 }
 
 impl Value {
@@ -231,6 +234,7 @@ impl Value {
             Value::DeviceBuffer(_) => "tensor",
             Value::Slice { .. } => "slice",
             Value::ArrayFile(_) => "array file",
+            Value::Tokenizer(_) => "tokenizer",
         }
     }
 }
@@ -255,6 +259,7 @@ impl fmt::Debug for Value {
             }
             Value::Slice { start, end } => write!(f, "Slice({}:{})", start, end),
             Value::ArrayFile(array) => write!(f, "ArrayFile({:?}, {:?})", array.path(), array.shape()),
+            Value::Tokenizer(tokenizer) => write!(f, "{tokenizer:?}"),
         }
     }
 }
@@ -487,6 +492,9 @@ fn format_value(value: &Value) -> String {
         },
         Value::Slice { start, end } => format!("{}:{}", start, end),
         Value::ArrayFile(array) => format!("<{} {}>", array.short_desc(), array.path()),
+        Value::Tokenizer(tokenizer) => {
+            format!("<tokenizer {} vocab {}>", tokenizer.source().display(), tokenizer.vocab_size())
+        }
     }
 }
 

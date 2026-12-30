@@ -76,6 +76,14 @@ sheaf_integration_test(
     env = {"IREE_COMPILE": "$(rootpath @iree_compiler//:iree-compile)"},
 )
 sheaf_integration_test(name = "shared_session")
+sheaf_integration_test(
+    name = "tokenizer_tests",
+    data = glob(["tokenizer/*.json"]) + ["//sheaf:bin", "@iree_compiler//:iree-compile"],
+    env = {
+        "IREE_COMPILE": "$(rootpath @iree_compiler//:iree-compile)",
+        "SHEAF_TEST_BINARY": "$(rootpath //sheaf:bin)",
+    },
+)
 
 sheaf_program_test(
     name = "regression_mlp",
@@ -312,6 +320,7 @@ test_suite(
         ":polymorphic_jit_reuse",
         ":prng_tests",
         ":shared_session",
+        ":tokenizer_tests",
         ":unit",
     ],
 )
