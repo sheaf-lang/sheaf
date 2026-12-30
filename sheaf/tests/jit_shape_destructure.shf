@@ -60,6 +60,7 @@
     (guard :shape [6 4] dict-result)
     (guard :shape [1 8 256] attended)
     (guard :range [0.0 0.0001] (abs (- attended explicit)))
-    (guard :range [300.0 400.0] (sum attended))
+    ;; The reference sum with a float64 softmax is 345812.8391.
+    (guard :range [345810.0 345816.0] (sum attended))
     (guard :range [2.9 3.1] cast-result)
     true))

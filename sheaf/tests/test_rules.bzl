@@ -1,4 +1,4 @@
-"""Rust test helpers for the Sheaf Cargo package."""
+"""Bazel helpers for Rust and Sheaf tests."""
 
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
 load("@rules_rust//rust:defs.bzl", "rust_test")
@@ -58,13 +58,14 @@ def sheaf_program_test(name, expression = None, data = [], device = "cpu", jit_s
         **kwargs
     )
 
-def sheaf_integration_test(name, data = [], env = None):
+def sheaf_integration_test(name, data = [], env = None, src = None, tags = []):
     test_env = {"RUST_TEST_THREADS": "1"}
     if env:
         test_env.update(env)
     rust_test(
         name = name,
-        srcs = [name + ".rs"],
+        srcs = [src or name + ".rs"],
+        tags = tags,
         aliases = aliases(package_name = _CARGO_PACKAGE),
         data = data,
         edition = crate_edition(package_name = _CARGO_PACKAGE),

@@ -81,6 +81,8 @@ pub(super) unsafe fn read_device_buffer<T: Copy>(
     out: &mut [T],
     what: &str,
 ) -> Result<(), SheafError> {
+    #[cfg(test)]
+    tests::DEVICE_READS.with(|count| count.set(count.get() + 1));
     let base = out.as_mut_ptr().cast::<u8>();
     let length = std::mem::size_of_val(out);
     let mut offset = 0;
@@ -438,6 +440,34 @@ mod tests {
     use ndarray::{ArrayD, IxDyn};
     use std::sync::Arc;
 
+    thread_local! {
+        pub(super) static DEVICE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn guards_read_device_memory_only_when_needed() {
+        use crate::core::expr::GuardCheck;
+        use crate::interpreter::{apply_guard_check, eval::Interpreter};
+
+        let mut interpreter = Interpreter::new();
+        interpreter.eval("(defn guard-double [x] (* x 2.0))").unwrap();
+        let values = interpreter.eval("(def result (guard-double (ones [2 3])))").unwrap();
+        let empty = interpreter.eval("(guard-double (zeros [0 3]))").unwrap();
+        let ids = interpreter.eval("(defn guard-ids [x] (cast x :i32)) (guard-ids (ones [2]))").unwrap();
+        for value in [&values, &empty, &ids] {
+            assert!(matches!(value, Value::DeviceBuffer(_)));
+        }
+        let range = GuardCheck::Range { lo: 2.0, hi: 2.0 };
+        let before = DEVICE_READS.get();
+        interpreter.eval("(guard :shape [2 3] result)").unwrap();
+        assert!(apply_guard_check(&GuardCheck::Shape(vec![3, 2]), &values).is_err());
+        apply_guard_check(&range, &empty).unwrap();
+        apply_guard_check(&GuardCheck::NoNan, &ids).unwrap();
+        assert_eq!(DEVICE_READS.get(), before);
+        apply_guard_check(&range, &values).unwrap();
+        assert_eq!(DEVICE_READS.get(), before + 1);
+    }
+
     #[test]
     fn numeric_lists_match_their_inferred_tensor_abi() {
         let device = std::env::var("SHEAF_SIGNATURE_DEVICE").unwrap_or_else(|_| "cpu".to_string());
@@ -563,10 +593,8 @@ mod tests {
         }
     }
 
-    /// A tensor of more than 4 GiB, written in 4 MiB chunks as safetensors
-    /// loading does. Chunk k holds k + 1 in every element, and reading back
-    /// the chunks around 2 GiB, 4 GiB and the end checks that every chunk
-    /// landed at its own offset.
+    /// Upload more than 4 GiB in 4 MiB chunks, each filled with its index + 1
+    /// as raw u16 bits. Check offsets around 2 GiB, 4 GiB and the buffer end.
     #[test]
     fn half_tensor_upload_handles_tensors_over_4_gib() {
         use super::HalfTensorUpload;

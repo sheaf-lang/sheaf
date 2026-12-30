@@ -53,6 +53,25 @@ sheaf_integration_test(
     ],
 )
 sheaf_integration_test(
+    name = "guard_tests",
+    data = ["//sheaf:bin", "@iree_compiler//:iree-compile"],
+    env = {
+        "IREE_COMPILE": "$(rootpath @iree_compiler//:iree-compile)",
+        "SHEAF_TEST_BINARY": "$(rootpath //sheaf:bin)",
+    },
+)
+sheaf_integration_test(
+    name = "guard_tests_metal",
+    src = "guard_tests.rs",
+    data = ["//sheaf:bin", "@iree_compiler//:iree-compile"],
+    env = {
+        "IREE_COMPILE": "$(rootpath @iree_compiler//:iree-compile)",
+        "SHEAF_GUARD_DEVICE": "metal",
+        "SHEAF_TEST_BINARY": "$(rootpath //sheaf:bin)",
+    },
+    tags = ["manual", "metal"],
+)
+sheaf_integration_test(
     name = "nanogpt_state_tests",
     data = [
         "//sheaf:bin",
@@ -298,6 +317,7 @@ test_suite(
     tests = [
         ":call_signature_tests",
         ":compiler_tests",
+        ":guard_tests",
         ":regression_clevr",
         ":regression_clevr_training",
         ":regression_dict_results",

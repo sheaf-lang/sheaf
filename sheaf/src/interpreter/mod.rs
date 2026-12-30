@@ -25,8 +25,9 @@ use crate::core::ast::SheafValue;
 use crate::core::expr::{BindingPattern, CompiledExpr, CompilerContext};
 use crate::core::error::SheafError;
 use crate::interpreter::env::{runtime_error, Env};
-use crate::interpreter::value::Value;
+use crate::interpreter::value::{Dtype, Value};
 use ndarray::{ArrayD, IxDyn};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 fn is_stdlib_location(loc: &crate::core::ast::SourceLocation) -> bool {
@@ -219,86 +220,127 @@ pub fn eval(expr: &CompiledExpr, env: &mut Env) -> Result<Value, SheafError> {
 
 /// Check a guard condition against a value.
 /// Returns Ok(()) if the check passes, Err(message) if it fails.
+///
+/// Shape checks use metadata only. Element checks copy device data to the
+/// host when needed, without replacing the original value.
 pub fn apply_guard_check(
     check: &crate::core::expr::GuardCheck,
     val: &Value,
 ) -> Result<(), String> {
     use crate::core::expr::GuardCheck;
     match check {
-        GuardCheck::NoNan => {
-            match val {
-                Value::Tensor { data, .. }
-                    if data.iter().any(|x| !x.is_finite()) => {
-                        let stats = format_value_brief(val);
-                        return Err(format!("Tensor contains NaN or Inf values: {}", stats));
-                    }
-                Value::Float(f)
-                    if !f.is_finite() => {
-                        return Err(format!("Value is {}", f));
-                    }
-                Value::Dict(map) => {
-                    for (k, v) in map {
-                        if let Err(e) = apply_guard_check(check, v) {
-                            return Err(format!(":{} -> {}", k, e));
-                        }
-                    }
-                }
-                Value::List(items) => {
-                    for (i, v) in items.iter().enumerate() {
-                        if let Err(e) = apply_guard_check(check, v) {
-                            return Err(format!("[{}] -> {}", i, e));
-                        }
-                    }
-                }
-                _ => {}
+        GuardCheck::NoNan => check_guard_finite(val),
+        GuardCheck::Range { lo, hi } => check_guard_range(*lo, *hi, val),
+        GuardCheck::Shape(expected) => {
+            match guard_shape(val) {
+                Some(actual) if actual != *expected => Err(format!(
+                    "Shape mismatch: expected {:?}, got {:?}",
+                    expected, actual
+                )),
+                _ => Ok(()),
+            }
+        }
+    }
+}
+
+/// Shape of a tensor or scalar, without reading its elements. None for the
+/// values that shape guards do not check.
+fn guard_shape(val: &Value) -> Option<Vec<i64>> {
+    match val {
+        Value::Int(_) | Value::Float(_) => Some(Vec::new()),
+        _ => val.tensor_shape().map(|shape| shape.iter().map(|&d| d as i64).collect()),
+    }
+}
+
+/// Elements of a tensor as f32, with its dtype.
+type GuardElements<'a> = (Cow<'a, ArrayD<f32>>, Dtype);
+
+/// Reads the elements a guard checks. A device tensor is copied to the host,
+/// unless it is empty and there is nothing to read.
+fn guard_elements(val: &Value) -> Result<Option<GuardElements<'_>>, String> {
+    match val {
+        Value::Tensor { data, dtype } => Ok(Some((Cow::Borrowed(&**data), *dtype))),
+        Value::DeviceBuffer(db) if db.shape.contains(&0) => {
+            Ok(Some((Cow::Owned(ArrayD::zeros(IxDyn(&db.shape))), db.dtype)))
+        }
+        Value::DeviceBuffer(db) => match db.to_host() {
+            Ok(data) => Ok(Some((Cow::Owned(data), db.dtype))),
+            Err(e) => Err(format!("Cannot read the tensor from the device: {}", e)),
+        },
+        _ => Ok(None),
+    }
+}
+
+fn check_guard_finite(val: &Value) -> Result<(), String> {
+    match val {
+        Value::Float(f) if !f.is_finite() => Err(format!("Value is {}", f)),
+        // Integer tensors cannot hold NaN or Inf, no need to read them.
+        Value::DeviceBuffer(db) if db.dtype.is_integer() => Ok(()),
+        Value::Tensor { .. } | Value::DeviceBuffer(_) => {
+            if let Some((data, dtype)) = guard_elements(val)?
+                && data.iter().any(|x| !x.is_finite())
+            {
+                return Err(format!(
+                    "Tensor contains NaN or Inf values: {}",
+                    format_tensor_brief(&data, dtype)
+                ));
             }
             Ok(())
         }
-        GuardCheck::Range { lo, hi } => {
-            if let Value::Tensor { data, .. } = val {
+        Value::Dict(map) => {
+            for (k, v) in map {
+                if let Err(e) = check_guard_finite(v) {
+                    return Err(format!(":{} -> {}", k, e));
+                }
+            }
+            Ok(())
+        }
+        Value::List(items) | Value::Tuple(items) => {
+            for (i, v) in items.iter().enumerate() {
+                if let Err(e) = check_guard_finite(v) {
+                    return Err(format!("[{}] -> {}", i, e));
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A NaN is outside every range, so it fails the check whatever the bounds.
+fn check_guard_range(lo: f64, hi: f64, val: &Value) -> Result<(), String> {
+    let (v_min, v_max, has_nan) = match val {
+        Value::Int(n) => (*n as f64, *n as f64, false),
+        Value::Float(f) => (*f as f64, *f as f64, f.is_nan()),
+        _ => match guard_elements(val)? {
+            Some((data, _)) => {
                 let v_min = data.iter().cloned().fold(f32::INFINITY, f32::min);
                 let v_max = data.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                if (v_min as f64) < *lo || (v_max as f64) > *hi {
-                    return Err(format!(
-                        "Value range [{:.2e}, {:.2e}] outside allowed [{}, {}]",
-                        v_min, v_max, lo, hi
-                    ));
-                }
+                (v_min as f64, v_max as f64, data.iter().any(|x| x.is_nan()))
             }
-            Ok(())
-        }
-        GuardCheck::Shape(expected) => {
-            if let Value::Tensor { data, .. } = val {
-                let actual: Vec<i64> = data.shape().iter().map(|&d| d as i64).collect();
-                if actual != *expected {
-                    return Err(format!(
-                        "Shape mismatch: expected {:?}, got {:?}",
-                        expected, actual
-                    ));
-                }
-            }
-            Ok(())
-        }
+            None => return Ok(()),
+        },
+    };
+    if has_nan {
+        return Err(format!("Value contains NaN, outside allowed [{}, {}]", lo, hi));
     }
+    if v_min < lo || v_max > hi {
+        return Err(format!(
+            "Value range [{:.2e}, {:.2e}] outside allowed [{}, {}]",
+            v_min, v_max, lo, hi
+        ));
+    }
+    Ok(())
 }
 
-fn format_value_brief(val: &Value) -> String {
-    match val {
-        Value::Tensor { data, .. } => {
-            let shape: Vec<usize> = data.shape().to_vec();
-            let shape_str: String = shape.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("x");
-            let v_min = data.iter().cloned().fold(f32::INFINITY, f32::min);
-            let v_max = data.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            format!("f32[{}] [min:{:.2e} max:{:.2e}]", shape_str, v_min, v_max)
-        }
-        other => format!("{}", other),
-    }
+fn format_tensor_brief(data: &ArrayD<f32>, dtype: Dtype) -> String {
+    let shape_str: String = data.shape().iter().map(|d| d.to_string()).collect::<Vec<_>>().join("x");
+    let v_min = data.iter().cloned().fold(f32::INFINITY, f32::min);
+    let v_max = data.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    format!("{}[{}] [min:{:.2e} max:{:.2e}]", dtype.name(), shape_str, v_min, v_max)
 }
 
-/// Bind a pattern name to a value in the current scope.
-///
-/// Patterns:
-///   - Simple: `"x"` -> env["x"] = val
+/// Bind names in a pattern to values in the current scope.
 fn bind_pattern(pattern: &BindingPattern, val: Value, env: &mut Env) -> Result<(), SheafError> {
     match pattern {
         BindingPattern::Simple(name) => {
@@ -333,11 +375,6 @@ fn bind_pattern(pattern: &BindingPattern, val: Value, env: &mut Env) -> Result<(
 }
 
 fn eval_vector(elements: &[CompiledExpr], env: &mut Env) -> Result<Value, SheafError> {
-    // Mirror of classify_vectors in lowering/transforms.rs.
-    // Stacking rule (Decision D1, revisited):
-    //   - All numeric scalars -> 1-D Tensor (matches classify rule 1/2).
-    //   - All Tensors of the same inner shape (i.e. nested literal like [[1 2] [3 4]]) -> stack.
-    //   - Heterogeneous or runtime expressions -> Value::List (classify rule 3).
     let vals: Result<Vec<Value>, _> = elements.iter().map(|e| eval(e, env)).collect();
     let vals = vals?;
 
@@ -345,7 +382,6 @@ fn eval_vector(elements: &[CompiledExpr], env: &mut Env) -> Result<Value, SheafE
         return Ok(Value::List(vec![]));
     }
 
-    // Rule 1 (mirror of classify rule 2): all scalar -> 1-D tensor.
     let all_scalar = vals.iter().all(|v| matches!(v, Value::Int(_) | Value::Float(_)));
     if all_scalar {
         let data: Vec<f32> = vals.iter().map(|v| v.to_f64().unwrap() as f32).collect();
@@ -353,11 +389,7 @@ fn eval_vector(elements: &[CompiledExpr], env: &mut Env) -> Result<Value, SheafE
         return Ok(Value::tensor_f32(arr));
     }
 
-    // Rule 2 (literal stacking only): stack nested *literal* vectors such as
-    // `[[1 2] [3 4]]` into a 2-D tensor. Runtime vectors of tensors (e.g. `[a b]`
-    // where a, b are tensors) are NOT stacked: they become a List, matching
-    // classify_vectors which turns them into a Tuple (Decision D1: no implicit
-    // stacking of runtime tensors).
+    // Stack nested vector literals, but preserve lists of runtime tensors.
     let all_literal_vectors = elements
         .iter()
         .all(|e| matches!(e, CompiledExpr::Vector(_)));
@@ -382,8 +414,6 @@ fn eval_vector(elements: &[CompiledExpr], env: &mut Env) -> Result<Value, SheafE
         }
     }
 
-    // Otherwise: heterogeneous list (1+ tensor or tuple) -> List.
-    // rule 3 of classify: at least one non-scalar -> List, not stacked tensor.
     Ok(Value::List(vals))
 }
 
@@ -447,7 +477,6 @@ fn eval_call(name: &str, args: &[CompiledExpr], env: &mut Env) -> Result<Value, 
         Some(Value::BuiltinFn { name, .. }) => crate::core::signature::OpId::resolve(&name),
         _ => None,
     };
-    // Evaluate args, splitting kwargs only for functions that use them
     let (pos_args, kwargs) = if has_kwargs {
         split_kwargs(args, operation, env)?
     } else {
@@ -482,7 +511,6 @@ fn eval_call(name: &str, args: &[CompiledExpr], env: &mut Env) -> Result<Value, 
         _ => {}
     }
 
-    // Try builtin from env
     if let Some(Value::BuiltinFn { func, .. }) = env.get_global(name) {
         if let Some(ref mut p) = env.profiler { p.enter(name); }
         let result = func(&pos_args, &kwargs);
@@ -490,7 +518,6 @@ fn eval_call(name: &str, args: &[CompiledExpr], env: &mut Env) -> Result<Value, 
         return result;
     }
 
-    // Try user-defined function from registry
     if let Some(mut func_def) = env.registry.get(name).cloned() {
         if func_def.requires_initialization && env.get_global(name).is_none() {
             return Err(runtime_error(format!("Undefined symbol: {}", name)));
@@ -527,7 +554,7 @@ fn eval_call(name: &str, args: &[CompiledExpr], env: &mut Env) -> Result<Value, 
                 });
             }
 
-        // Record the first call for tracing (sheaf build --trace-with)
+        // Record the first call to each function.
         if let Some(ref mut records) = env.call_records {
             let is_new = !records.contains_key(name);
             records.entry(name.to_string()).or_insert_with(|| {
@@ -537,7 +564,6 @@ fn eval_call(name: &str, args: &[CompiledExpr], env: &mut Env) -> Result<Value, 
             });
             if is_new {
                 env.trace_stale_calls = 0;
-                // Check if all target functions have been observed
                 if let Some(ref targets) = env.trace_targets
                     && targets.iter().all(|t| records.contains_key(t.as_str())) {
                         return Err(SheafError::Runtime {
@@ -547,7 +573,7 @@ fn eval_call(name: &str, args: &[CompiledExpr], env: &mut Env) -> Result<Value, 
                     }
             } else {
                 env.trace_stale_calls += 1;
-                // No new recordings for many calls, we're in a loop, stop
+                // Stop tracing after repeated calls reveal no new functions.
                 if env.trace_stale_calls > 20 {
                     return Err(SheafError::Runtime {
                         message: "trace complete".to_string(),
@@ -609,7 +635,6 @@ fn eval_call(name: &str, args: &[CompiledExpr], env: &mut Env) -> Result<Value, 
             }
         }
 
-        // Interpret (only reached when no VMFB exists yet, i.e. first-time tracing)
         if let Some(ref body) = func_def.body_compiled {
             let tracing = env.tracer.as_ref().is_some_and(|t| t.is_active(name));
             if tracing {
@@ -629,7 +654,6 @@ fn eval_call(name: &str, args: &[CompiledExpr], env: &mut Env) -> Result<Value, 
                 let mut tracer = env.tracer.take().unwrap();
                 if let Ok(ref val) = result {
                     tracer.log_return(name, val);
-                    tracer.check_cli_guards(name, val);
                 }
                 env.tracer = Some(tracer);
             }
@@ -649,7 +673,6 @@ fn eval_call(name: &str, args: &[CompiledExpr], env: &mut Env) -> Result<Value, 
         if let Some(ref mut p) = env.profiler { p.exit(); }
     }
 
-    // Try function value in env
     if let Ok(func_val) = env.module_value(name) {
         return call_function(&func_val, &pos_args, env);
     }
@@ -751,7 +774,6 @@ pub(crate) fn call_function(func: &Value, args: &[Value], env: &mut Env) -> Resu
                 }
                 return vag::eval_value_and_grad_call(vag_fn, &args[0], env);
             }
-            // Normal function call
             let Value::Function { name, params, body, closure, .. } = func else { unreachable!() };
             if params.len() != args.len() {
                 return Err(runtime_error(format!("{} expects {} arguments, got {}",
