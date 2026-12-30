@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Damien Boureille
 // Licensed under the MIT License.
 
-//! Text tokenization with IREE.
+//! Tokenizers and command-line arguments.
 
 use super::*;
 use crate::runtime::tokenizer::{EncodeOptions, Tokenizer};
@@ -12,10 +12,20 @@ use std::path::Path;
 const LARGEST_EXACT_ID: usize = 1 << 24;
 
 pub(super) fn register(env: &mut Env) {
+    register_native_builtin(env, OpId::Args, builtin_args);
     register_native_builtin(env, OpId::LoadTokenizer, builtin_load_tokenizer);
     register_native_builtin(env, OpId::Tokenize, builtin_tokenize);
     register_native_builtin(env, OpId::Detokenize, builtin_detokenize);
     register_native_builtin(env, OpId::TokenId, builtin_token_id);
+}
+
+fn builtin_args(args: &[Value], kw: &BTreeMap<String, Value>) -> R {
+    expect_options("args", kw, &[])?;
+    if !args.is_empty() {
+        return Err(arity_error("args", 0, args.len()));
+    }
+    let values = crate::core::config::script_args().iter().cloned().map(Value::String).collect();
+    Ok(Value::List(values))
 }
 
 fn builtin_load_tokenizer(args: &[Value], kw: &BTreeMap<String, Value>) -> R {

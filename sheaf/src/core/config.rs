@@ -6,6 +6,7 @@
 use std::sync::OnceLock;
 
 static CONFIG: OnceLock<RuntimeConfig> = OnceLock::new();
+static SCRIPT_ARGS: OnceLock<Vec<String>> = OnceLock::new();
 
 pub struct RuntimeConfig {
     pub verbosity: u8,
@@ -20,6 +21,15 @@ pub fn init(verbosity: u8, device: Option<String>, jit_profile: bool) {
 
 pub fn init_with_jit_strict(verbosity: u8, device: Option<String>, jit_profile: bool, jit_strict: bool) {
     let _ = CONFIG.set(RuntimeConfig { verbosity, device, jit_profile, jit_strict });
+}
+
+/// Sets the arguments that follow the script on the command line.
+pub fn set_script_args(args: Vec<String>) {
+    let _ = SCRIPT_ARGS.set(args);
+}
+
+pub fn script_args() -> &'static [String] {
+    SCRIPT_ARGS.get().map(Vec::as_slice).unwrap_or(&[])
 }
 
 pub fn verbosity() -> u8 {

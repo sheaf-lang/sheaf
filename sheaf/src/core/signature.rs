@@ -118,6 +118,7 @@ operations! {
         Gensym => ("gensym", []),
         SymbolPredicate => ("symbol?", []),
         Time => ("time", []),
+        Args => ("args", []),
         LoadTokenizer => ("load-tokenizer", []),
         Tokenize => ("tokenize", []),
         Detokenize => ("detokenize", []),

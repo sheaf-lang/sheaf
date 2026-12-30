@@ -12,7 +12,11 @@ use std::process::exit;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let tail = &args[1..];
+    // Everything after `--` belongs to the script, even if it looks like an option.
+    let (tail, after_separator) = match args[1..].iter().position(|a| a == "--") {
+        Some(i) => (&args[1..1 + i], &args[2 + i..]),
+        None => (&args[1..], &[][..]),
+    };
 
     // Help and version take precedence over all other arguments.
     if tail.iter().any(|a| a == "--help" || a == "-h") {
@@ -98,6 +102,8 @@ fn main() {
 
         Some(file) if file.ends_with(".shf") || std::path::Path::new(file).exists() => {
             let pos = first_positional.unwrap();
+            let script_args = remaining[pos + 1..].iter().chain(after_separator).cloned().collect();
+            sheaf_compiler::core::config::set_script_args(script_args);
             run_file_v2(
                 &remaining[pos],
                 blame,
@@ -119,6 +125,7 @@ fn main() {
                     sheaf_msg!("sheaf: -c requires an expression");
                     exit(1);
                 }
+                sheaf_compiler::core::config::set_script_args(after_separator.to_vec());
                 run_expr_v2(&expr, blame, trace_enabled, trace_scope, cli_guards, mem_profile);
             } else if remaining.is_empty() {
                 run_repl();
@@ -139,8 +146,8 @@ fn print_help() {
 
 Usage:
     sheaf                              Launch interactive REPL
-    sheaf [OPTIONS] FILE               Run a Sheaf file
-    sheaf -c EXPR                      Evaluate an expression
+    sheaf [OPTIONS] FILE [ARGS...]     Run a Sheaf file
+    sheaf -c EXPR [-- ARGS...]         Evaluate an expression
     sheaf init-ai                      Generate context file for AI assistants
 
 Options:
@@ -163,7 +170,11 @@ Examples:
     sheaf --blame train.shf
     sheaf --guard no-nan train.shf
     sheaf --mem-profile gpt2.shf
-    sheaf train.shf --guard loss:range:0:20",
+    sheaf train.shf --guard loss:range:0:20
+    sheaf generate.shf \"Once upon a time\" -- --not-a-sheaf-option
+
+Arguments after the file go to the script. Sheaf options are recognized
+anywhere before a `--` separator.",
         sheaf_compiler::SHEAF_VERSION
     );
 }

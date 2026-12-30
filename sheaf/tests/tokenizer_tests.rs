@@ -300,6 +300,7 @@ fn invalid_calls_are_reported() {
         ("(detokenize tok '[1.5])", "expected an integer"),
         ("(detokenize tok (ones [2 2]))", "1-D tensor"),
         ("(token-id tok \"<no-such-token>\")", "is not in the vocabulary"),
+        ("(args 1)", "args"),
     ];
     for (call, message) in cases {
         let source = format!("{} {call}", load("bpe-byte-fallback"));
@@ -350,6 +351,26 @@ fn sheaf() -> std::process::Command {
     let mut command = std::process::Command::new(binary);
     command.args(["--device", "cpu"]);
     command
+}
+
+#[test]
+fn script_arguments_follow_the_file() {
+    let script = std::env::temp_dir().join(format!("sheaf-args-{}.shf", std::process::id()));
+    std::fs::write(&script, "(print (args))").unwrap();
+    let output = sheaf().arg(&script).args(["one", "two words", "--", "-v", "--"]).output().unwrap();
+    std::fs::remove_file(&script).unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.starts_with("['one', 'two words', '-v', '--']"), "{stdout}");
+}
+
+#[test]
+fn expressions_read_arguments_after_the_separator() {
+    let output = sheaf().args(["-c", "(print (args))", "--", "--help"]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "['--help']");
+    let output = sheaf().args(["-c", "(print (args))"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "[]");
 }
 
 #[test]
