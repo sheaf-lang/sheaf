@@ -6,8 +6,39 @@
 use crate::core::dtype::ElementType;
 use crate::lowering::stablehlo::{Register, StableHLOType};
 use crate::core::expr::CompiledExpr;
-use crate::core::error::SheafResult;
+use crate::core::error::{SheafError, SheafResult, SourceLocation};
 use super::CodeGenerator;
+
+/// Options of a reduction call, after its operand.
+pub(crate) struct ReductionArguments<'e> {
+    pub axis: Option<&'e CompiledExpr>,
+    pub keepdims: bool,
+}
+
+/// Read `:axis value` and `:keepdims`, which may be followed by a boolean.
+/// Other keywords, such as a dtype, are skipped.
+pub(crate) fn reduction_arguments(options: &[CompiledExpr]) -> ReductionArguments<'_> {
+    let mut arguments = ReductionArguments { axis: None, keepdims: false };
+    let mut index = 0;
+    while index < options.len() {
+        match (&options[index], options.get(index + 1)) {
+            (CompiledExpr::Keyword(key), Some(axis)) if key == "axis" => {
+                arguments.axis = Some(axis);
+                index += 2;
+            }
+            (CompiledExpr::Keyword(key), Some(CompiledExpr::Boolean(keep))) if key == "keepdims" => {
+                arguments.keepdims = *keep;
+                index += 2;
+            }
+            (CompiledExpr::Keyword(key), _) if key == "keepdims" => {
+                arguments.keepdims = true;
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    arguments
+}
 
 impl<'a> CodeGenerator<'a> {
     pub(super) fn generate_reduction_builtin(
@@ -38,59 +69,32 @@ impl<'a> CodeGenerator<'a> {
         args: &[CompiledExpr],
     ) -> SheafResult<(Register, StableHLOType)> {
         let (operand_reg, operand_ty) = self.generate(&args[0])?;
-
-        let mut axis: Option<i64> = None;
-        let mut keepdims = false;
-        let mut i = 1;
-        while i < args.len() {
-            match &args[i] {
-                CompiledExpr::Keyword(k) if k == "axis" => {
-                    if i + 1 < args.len() {
-                        match &args[i + 1] {
-                            CompiledExpr::Integer(n) => {
-                                axis = Some(*n);
-                                i += 2;
-                                continue;
-                            }
-                            CompiledExpr::Float(f) => {
-                                axis = Some(*f as i64);
-                                i += 2;
-                                continue;
-                            }
-                            _ => {
-                                if let Ok((reg, _)) = self.generate(&args[i + 1])
-                                    && let Some(v) = self.emitter.known_scalar_value(&reg)
-                                {
-                                    axis = Some(v as i64);
-                                    i += 2;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                    i += 1;
-                }
-                CompiledExpr::Keyword(k) if k == "keepdims" => {
-                    if i + 1 < args.len()
-                        && let CompiledExpr::Boolean(b) = &args[i + 1]
-                    {
-                        keepdims = *b;
-                        i += 2;
-                        continue;
-                    }
-                    keepdims = true;
-                    i += 1;
-                }
-                _ => { i += 1; }
+        let compile_error = |message: String| SheafError::Compile {
+            message,
+            location: SourceLocation::unknown(),
+        };
+        let options = reduction_arguments(&args[1..]);
+        let axis = match options.axis {
+            None => None,
+            Some(CompiledExpr::Integer(axis)) => Some(*axis),
+            Some(CompiledExpr::Float(axis)) => Some(*axis as i64),
+            Some(expr) => {
+                let (reg, _) = self.generate(expr)?;
+                let axis = self.emitter.known_scalar_value(&reg).ok_or_else(|| {
+                    compile_error(format!("{name}: axis must be a constant integer"))
+                })?;
+                Some(axis as i64)
             }
-        }
+        };
+        crate::core::shape::reduce_shape(operand_ty.shape(), axis, options.keepdims)
+            .map_err(|error| compile_error(format!("{name}: {error}")))?;
 
         let (reg, ty) = match axis {
             Some(ax) => {
                 if name == "sum" {
-                    self.emitter.emit_reduce_sum(&operand_reg, &operand_ty, ax, keepdims)
+                    self.emitter.emit_reduce_sum(&operand_reg, &operand_ty, ax, options.keepdims)
                 } else {
-                    self.emitter.emit_reduce_mean(&operand_reg, &operand_ty, ax, keepdims)
+                    self.emitter.emit_reduce_mean(&operand_reg, &operand_ty, ax, options.keepdims)
                 }
             }
             None => {

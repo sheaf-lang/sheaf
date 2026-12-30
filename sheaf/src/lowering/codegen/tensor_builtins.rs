@@ -299,33 +299,29 @@ impl<'a> CodeGenerator<'a> {
     }
 
     fn gen_arange(&mut self, name: &str, args: &[CompiledExpr]) -> SheafResult<(Register, StableHLOType)> {
-        if args.len() == 1 {
-            let n = self.static_range_bound(&args[0]).ok_or_else(|| SheafError::Compile {
-                message: format!("{} expects an integer argument", name),
-                location: crate::core::error::SourceLocation::unknown(),
-            })?;
-            let (reg, ty) = self.emitter.emit_iota(&[n], 0);
-            Ok((reg, ty))
+        let compile_error = |message: String| SheafError::Compile {
+            message,
+            location: crate::core::error::SourceLocation::unknown(),
+        };
+        let (start, end) = if let [end] = args {
+            let end = self.static_range_bound(end)
+                .ok_or_else(|| compile_error(format!("{name} expects an integer argument")))?;
+            (None, end)
         } else {
-            let start = self.static_range_bound(&args[0]);
-            let end = self.static_range_bound(&args[1]);
-            if let (Some(start), Some(end)) = (start, end) {
-                let len = end.checked_sub(start).filter(|n| *n > 0).ok_or_else(|| SheafError::Compile {
-                    message: format!("range: end ({}) must be greater than start ({})", end, start),
-                    location: crate::core::error::SourceLocation::unknown(),
-                })?;
-                let (iota_reg, iota_ty) = self.emitter.emit_iota(&[len], 0);
-                if start == 0 {
-                    return Ok((iota_reg, iota_ty));
-                }
+            match (self.static_range_bound(&args[0]), self.static_range_bound(&args[1])) {
+                (Some(start), Some(end)) => (Some(start), end),
+                _ => return Err(compile_error("range expects integer arguments".to_string())),
+            }
+        };
+        let shape = crate::core::shape::arange_shape(start, end)
+            .map_err(|error| compile_error(error.to_string()))?;
+        let (iota_reg, iota_ty) = self.emitter.emit_iota(&shape, 0);
+        match start {
+            None | Some(0) => Ok((iota_reg, iota_ty)),
+            Some(start) => {
                 let start_reg = self.emitter.emit_constant_f32(start as f64);
                 let start_ty = StableHLOType::scalar_f32();
                 Ok(self.emitter.emit_binop("+", &iota_reg, &start_reg, &iota_ty, &start_ty))
-            } else {
-                Err(SheafError::Compile {
-                    message: "range expects integer arguments".to_string(),
-                    location: crate::core::error::SourceLocation::unknown(),
-                })
             }
         }
     }

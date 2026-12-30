@@ -478,7 +478,7 @@ pub struct JitCompiler {
     failed_vag: HashMap<String, JitDiagnostic>,
     /// Variants that failed compilation, with the original diagnostic.
     failed_keys: HashMap<JitCacheKey, JitDiagnostic>,
-    /// Cache compiled VAG sessions: vag_key -> (session_idx, signature, param_names)
+    /// Cached VAG modules: key -> (module_name, signature, param_names).
     vag_cache: HashMap<String, (String, FunctionSignature, Vec<String>)>,
     /// Definition identities already validated by the full compilation-key path.
     definition_identities: HashMap<usize, DefinitionIdentity>,
@@ -1302,6 +1302,30 @@ mod cache_key_tests {
             ),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn invalid_reduction_and_range_are_sheaf_errors() {
+        let cases = [
+            ("(sum x :axis 2)", "sum: axis 2 is out of bounds for rank 2"),
+            ("(mean x :axis -3 :keepdims)", "mean: axis -3 is out of bounds for rank 2"),
+            ("(sum x :axis (max x))", "sum: axis must be a constant integer"),
+            ("(+ (arange -2) (sum x))", "range: length -2 must not be negative"),
+            ("(+ (range 3 3) (sum x))", "range: end (3) must be greater than start (3)"),
+        ];
+        for (body, expected) in cases {
+            let source = format!("(defn bad [x] {body})");
+            let outcome = compile_jit_case(&source, "bad", &[tensor_f32(vec![2, 3], 1.0)]);
+            let diagnostic = match outcome {
+                JitCompileOutcome::Failed(diagnostic) => diagnostic,
+                other => panic!("{body}: must not compile: {other:?}"),
+            };
+            let error = match &diagnostic {
+                JitDiagnostic::Unsupported(_, Some(error)) => error.as_ref(),
+                other => panic!("{body}: expected a Sheaf diagnostic, got {other:?}"),
+            };
+            assert!(error.short_message().contains(expected), "{body}: {error:?}");
+        }
     }
 
     #[test]

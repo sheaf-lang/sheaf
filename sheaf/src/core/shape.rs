@@ -87,9 +87,121 @@ where
     Ok(axes)
 }
 
+/// Index of `axis` in a shape of rank `rank`. A negative axis counts from
+/// the last dimension.
+pub fn normalize_axis(axis: i64, rank: usize) -> Option<usize> {
+    let rank = i64::try_from(rank).ok()?;
+    let axis = if axis < 0 { axis.checked_add(rank)? } else { axis };
+    (0..rank).contains(&axis).then_some(axis as usize)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReduceError {
+    pub axis: i64,
+    pub rank: usize,
+}
+
+impl std::fmt::Display for ReduceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "axis {} is out of bounds for rank {}", self.axis, self.rank)
+    }
+}
+
+/// Return the shape of a reduction along `axis`, or along every axis when
+/// `axis` is None. A full reduction gives a scalar even with `keepdims`.
+///
+/// A scalar is returned unchanged whatever the axis, as codegen does.
+pub fn reduce_shape(
+    input: &[i64],
+    axis: Option<i64>,
+    keepdims: bool,
+) -> Result<Vec<i64>, ReduceError> {
+    let Some(axis) = axis.filter(|_| !input.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let index = normalize_axis(axis, input.len()).ok_or(ReduceError { axis, rank: input.len() })?;
+    let mut shape = input.to_vec();
+    if keepdims {
+        shape[index] = 1;
+    } else {
+        shape.remove(index);
+    }
+    Ok(shape)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeError {
+    NegativeLength(i64),
+    Empty { start: i64, end: i64 },
+    Overflow,
+}
+
+impl std::fmt::Display for RangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NegativeLength(length) => {
+                write!(f, "range: length {length} must not be negative")
+            }
+            Self::Empty { start, end } => {
+                write!(f, "range: end ({end}) must be greater than start ({start})")
+            }
+            Self::Overflow => write!(f, "range: length overflows"),
+        }
+    }
+}
+
+/// Return the shape of `(arange end)` when `start` is None, or of
+/// `(arange start end)`.
+///
+/// Unlike the interpreter, which returns an empty tensor, codegen rejects
+/// a negative length and a two argument range that does not increase.
+pub fn arange_shape(start: Option<i64>, end: i64) -> Result<Vec<i64>, RangeError> {
+    match start {
+        None if end < 0 => Err(RangeError::NegativeLength(end)),
+        None => Ok(vec![end]),
+        Some(start) => match end.checked_sub(start).ok_or(RangeError::Overflow)? {
+            length if length > 0 => Ok(vec![length]),
+            _ => Err(RangeError::Empty { start, end }),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BroadcastError, broadcast_shapes};
+
+    #[test]
+    fn reduce_removes_or_keeps_one_axis() {
+        use super::{ReduceError, reduce_shape};
+        assert_eq!(reduce_shape(&[2, 3, 4], None, false), Ok(vec![]));
+        assert_eq!(reduce_shape(&[2, 3, 4], None, true), Ok(vec![]));
+        assert_eq!(reduce_shape(&[2, 3, 4], Some(1), false), Ok(vec![2, 4]));
+        assert_eq!(reduce_shape(&[2, 3, 4], Some(-1), true), Ok(vec![2, 3, 1]));
+        assert_eq!(reduce_shape(&[2, 3, 4], Some(-3), false), Ok(vec![3, 4]));
+        assert_eq!(reduce_shape(&[5], Some(0), false), Ok(vec![]));
+        assert_eq!(reduce_shape(&[0, 3], Some(0), false), Ok(vec![3]));
+        assert_eq!(reduce_shape(&[0, 3], Some(1), true), Ok(vec![0, 1]));
+        assert_eq!(reduce_shape(&[], Some(4), true), Ok(vec![]));
+        assert_eq!(reduce_shape(&[2, 3], Some(2), false), Err(ReduceError { axis: 2, rank: 2 }));
+        assert_eq!(reduce_shape(&[2, 3], Some(-3), true), Err(ReduceError { axis: -3, rank: 2 }));
+        let lowest = ReduceError { axis: i64::MIN, rank: 2 };
+        assert_eq!(reduce_shape(&[2, 3], Some(i64::MIN), false), Err(lowest));
+    }
+
+    #[test]
+    fn arange_length_follows_codegen() {
+        use super::{RangeError, arange_shape};
+        assert_eq!(arange_shape(None, 4), Ok(vec![4]));
+        assert_eq!(arange_shape(None, 0), Ok(vec![0]));
+        assert_eq!(arange_shape(Some(2), 6), Ok(vec![4]));
+        assert_eq!(arange_shape(Some(-3), 2), Ok(vec![5]));
+        assert_eq!(arange_shape(Some(-5), -2), Ok(vec![3]));
+        assert_eq!(arange_shape(None, -2), Err(RangeError::NegativeLength(-2)));
+        assert_eq!(arange_shape(Some(3), 3), Err(RangeError::Empty { start: 3, end: 3 }));
+        assert_eq!(arange_shape(Some(3), 1), Err(RangeError::Empty { start: 3, end: 1 }));
+        assert_eq!(arange_shape(Some(i64::MIN), i64::MAX), Err(RangeError::Overflow));
+        assert_eq!(arange_shape(Some(i64::MAX), i64::MIN), Err(RangeError::Overflow));
+    }
 
     #[test]
     fn adjoint_contraction_requires_a_broadcast_suffix() {
