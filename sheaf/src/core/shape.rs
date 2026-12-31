@@ -166,6 +166,62 @@ pub fn arange_shape(start: Option<i64>, end: i64) -> Result<Vec<i64>, RangeError
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConcatError {
+    NoOperands,
+    AxisOutOfBounds { axis: i64, rank: usize },
+    RankMismatch,
+    DimensionMismatch,
+    InvalidDimension,
+    Overflow,
+}
+
+impl std::fmt::Display for ConcatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoOperands => write!(f, "concat expects at least one tensor"),
+            Self::AxisOutOfBounds { axis, rank } => {
+                write!(f, "concat: axis {axis} is out of bounds for rank {rank}")
+            }
+            Self::RankMismatch => write!(f, "concat: all tensors must have the same rank"),
+            Self::DimensionMismatch => {
+                write!(f, "concat: non-concatenated dimensions must match")
+            }
+            Self::InvalidDimension => write!(f, "concat: dimensions must be non-negative"),
+            Self::Overflow => write!(f, "concat: result dimension overflows"),
+        }
+    }
+}
+
+/// Return the normalized axis and the result shape of a concatenation.
+///
+/// `axis` may be negative and counts from the last dimension. All operands
+/// must have the same rank and agree on every dimension except `axis`.
+pub fn concat_shape(operands: &[&[i64]], axis: i64) -> Result<(usize, Vec<i64>), ConcatError> {
+    let first = operands.first().ok_or(ConcatError::NoOperands)?;
+    let rank = first.len();
+    let axis_index = normalize_axis(axis, rank).ok_or(ConcatError::AxisOutOfBounds { axis, rank })?;
+    let mut shape = first.to_vec();
+    shape[axis_index] = 0;
+    for operand in operands {
+        if operand.len() != rank {
+            return Err(ConcatError::RankMismatch);
+        }
+        if operand.iter().any(|&dimension| dimension < 0) {
+            return Err(ConcatError::InvalidDimension);
+        }
+        if operand.iter().zip(first.iter()).enumerate()
+            .any(|(index, (actual, expected))| index != axis_index && actual != expected)
+        {
+            return Err(ConcatError::DimensionMismatch);
+        }
+        shape[axis_index] = shape[axis_index]
+            .checked_add(operand[axis_index])
+            .ok_or(ConcatError::Overflow)?;
+    }
+    Ok((axis_index, shape))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReshapeError {
     InvalidDimension(i64),
@@ -245,6 +301,32 @@ pub fn reshape_shape(input: &[i64], target: &[i64]) -> Result<Vec<i64>, ReshapeE
 #[cfg(test)]
 mod tests {
     use super::{BroadcastError, broadcast_shapes};
+
+    #[test]
+    fn concat_sums_the_axis_and_keeps_other_dimensions() {
+        use super::concat_shape;
+        assert_eq!(concat_shape(&[&[2, 2, 4], &[2, 2, 4]], -1), Ok((2, vec![2, 2, 8])));
+        assert_eq!(concat_shape(&[&[2, 3], &[5, 3], &[1, 3]], 0), Ok((0, vec![8, 3])));
+        assert_eq!(concat_shape(&[&[2, 1, 4], &[2, 3, 4]], -2), Ok((1, vec![2, 4, 4])));
+        assert_eq!(concat_shape(&[&[3]], 0), Ok((0, vec![3])));
+        assert_eq!(concat_shape(&[&[0, 2], &[4, 2]], 0), Ok((0, vec![4, 2])));
+    }
+
+    #[test]
+    fn concat_rejects_invalid_operands() {
+        use super::{ConcatError, concat_shape};
+        let out_of_bounds = |axis, rank| Err(ConcatError::AxisOutOfBounds { axis, rank });
+        assert_eq!(concat_shape(&[], 0), Err(ConcatError::NoOperands));
+        assert_eq!(concat_shape(&[&[], &[]], 0), out_of_bounds(0, 0));
+        assert_eq!(concat_shape(&[&[2, 3]], 2), out_of_bounds(2, 2));
+        assert_eq!(concat_shape(&[&[2, 3]], -3), out_of_bounds(-3, 2));
+        assert_eq!(concat_shape(&[&[2, 3]], i64::MIN), out_of_bounds(i64::MIN, 2));
+        assert_eq!(concat_shape(&[&[2, 3], &[2, 3, 1]], 0), Err(ConcatError::RankMismatch));
+        assert_eq!(concat_shape(&[&[2, 3], &[3, 3]], 1), Err(ConcatError::DimensionMismatch));
+        assert_eq!(concat_shape(&[&[2, -1], &[2, 3]], 0), Err(ConcatError::InvalidDimension));
+        assert_eq!(concat_shape(&[&[-1, 3], &[2, 3]], 0), Err(ConcatError::InvalidDimension));
+        assert_eq!(concat_shape(&[&[i64::MAX], &[1]], 0), Err(ConcatError::Overflow));
+    }
 
     #[test]
     fn reduce_removes_or_keeps_one_axis() {

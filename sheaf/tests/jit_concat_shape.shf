@@ -1,0 +1,115 @@
+;; Static shapes of concat results, checked under --jit-strict.
+
+(defn max-error [a b]
+  (max (abs (- a b))))
+
+(defn concat-last [x]
+  (let [y (concat x x :axis -1)
+        [T H D] (shape y)]
+    (reshape y [T (* H D)])))
+
+(defn concat-rows [a b]
+  (let [[rows cols] (shape (concat a b))]
+    (reshape (concat a b) [cols rows])))
+
+(defn concat-three [a b c]
+  (let [joined (concat a b c :axis 1)
+        alias joined
+        [B W D] (shape alias)]
+    (reshape alias [D (* B W)])))
+
+(defn concat-vector [a b]
+  (let [[n] (shape (concat a b))]
+    (+ (concat a b) (float (arange n)))))
+
+(defn stack-heads [x y]
+  (concat x y :axis -2))
+
+(defn merged-heads [x y]
+  (let [[T H D] (shape (stack-heads x y))]
+    (reshape (stack-heads x y) [D (* T H)])))
+
+(defn swap-halves [x]
+  (let [D (last (shape x))
+        half (// D 2)]
+    (concat (slice x half D :axis -1) (slice x 0 half :axis -1) :axis -1)))
+
+(defn composed-swap [x]
+  (let [[T H D] (shape (swap-halves x))]
+    (reshape (swap-halves x) [(* T H) D])))
+
+(defn concat-length [a b]
+  (zeros [(len (concat a b)) 2]))
+
+(defn broadcast-concat-shape [c x]
+  (shape (concat (* c x) (* c x))))
+
+(defn broadcast-concat-rows [c x]
+  (let [[rows cols] (shape (concat (* c x) (* c x)))]
+    (reshape (concat (* c x) (* c x)) [cols rows])))
+
+(let [x (reshape (float (arange 16)) [2 2 4])
+      a (reshape (float (arange 3)) [1 3])
+      b (+ 10.0 (reshape (float (arange 9)) [3 3]))
+      p (reshape (float (arange 4)) [2 1 2])
+      q (+ 10.0 (reshape (float (arange 8)) [2 2 2]))
+      r (+ 20.0 (reshape (float (arange 12)) [2 3 2]))
+      heads (reshape (float (arange 24)) [2 3 4])
+      rows-2x3 (tensor [[10.0 20.0 30.0] [40.0 50.0 60.0]])]
+  (do
+    ;; [2 2 4] joined with itself on the last axis
+    (guard :range [0.0 0.0] (max-error (float (shape (concat-last x))) (tensor [2 16])))
+    (guard :range [0.0 0.0]
+           (max-error (concat-last x)
+                      (tensor [[0 1 2 3 0 1 2 3 4 5 6 7 4 5 6 7]
+                               [8 9 10 11 8 9 10 11 12 13 14 15 12 13 14 15]])))
+
+    ;; default axis 0, operands of different lengths
+    (guard :range [0.0 0.0] (max-error (float (shape (concat-rows a b))) (tensor [3 4])))
+    (guard :range [0.0 0.0]
+           (max-error (concat-rows a b)
+                      (tensor [[0 1 2 10] [11 12 13 14] [15 16 17 18]])))
+
+    ;; three operands of widths 1, 2 and 3, through a let alias
+    (guard :range [0.0 0.0] (max-error (float (shape (concat-three p q r))) (tensor [2 12])))
+    (guard :range [0.0 0.0]
+           (max-error (concat-three p q r)
+                      (reshape (concat p q r :axis 1) [2 12])))
+    (guard :range [0.0 0.0]
+           (max-error (slice (concat-three p q r) 0 6 :axis 1)
+                      (tensor [[0 1 10 11 12 13] [2 3 14 15 16 17]])))
+
+    ;; rank 1
+    (guard :range [0.0 0.0] (max-error (float (shape (concat-vector (tensor [1 2]) (tensor [3 4 5])))) (tensor [5])))
+    (guard :range [0.0 0.0]
+           (max-error (concat-vector (tensor [1 2]) (tensor [3 4 5]))
+                      (tensor [1 3 5 7 9])))
+
+    ;; negative axis inside an inlined function
+    (guard :range [0.0 0.0] (max-error (float (shape (merged-heads p r))) (tensor [2 8])))
+    (guard :range [0.0 0.0]
+           (max-error (merged-heads p r)
+                      (reshape (concat p r :axis 1) [2 8])))
+
+    ;; slices and concat on computed sizes
+    (guard :range [0.0 0.0] (max-error (float (shape (composed-swap heads))) (tensor [6 4])))
+    (guard :range [0.0 0.0]
+           (max-error (slice (composed-swap heads) 0 2 :axis 0)
+                      (tensor [[2 3 0 1] [6 7 4 5]])))
+
+    ;; broadcast operands, [1 3] x [2 3] joined on axis 0
+    (guard :range [0.0 0.0]
+           (max-error (float (broadcast-concat-shape (tensor [[1.0 2.0 3.0]]) rows-2x3))
+                      (tensor [4 3])))
+    (guard :range [0.0 0.0]
+           (max-error (float (shape (broadcast-concat-rows (tensor [[1.0 2.0 3.0]]) rows-2x3)))
+                      (tensor [3 4])))
+    (guard :range [0.0 0.0]
+           (max-error (broadcast-concat-rows (tensor [[1.0 2.0 3.0]]) rows-2x3)
+                      (tensor [[10.0 40.0 90.0 40.0]
+                               [100.0 180.0 10.0 40.0]
+                               [90.0 40.0 100.0 180.0]])))
+
+    ;; len of a concat
+    (guard :range [0.0 0.0] (max-error (float (shape (concat-length a b))) (tensor [4 2])))
+    true))

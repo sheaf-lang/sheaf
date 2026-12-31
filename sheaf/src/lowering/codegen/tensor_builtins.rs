@@ -9,6 +9,16 @@ use crate::core::error::{SheafError, SheafResult};
 use crate::core::ast::SheafValue;
 use super::CodeGenerator;
 
+/// Split concat arguments into operands and the trailing `:axis` value.
+pub(crate) fn concat_arguments(args: &[CompiledExpr]) -> (&[CompiledExpr], Option<&CompiledExpr>) {
+    match args {
+        [operands @ .., CompiledExpr::Keyword(key), axis] if key == "axis" && !operands.is_empty() => {
+            (operands, Some(axis))
+        }
+        _ => (args, None),
+    }
+}
+
 impl<'a> CodeGenerator<'a> {
     pub(super) fn generate_tensor_builtin(
         &mut self,
@@ -325,29 +335,16 @@ impl<'a> CodeGenerator<'a> {
     }
 
     fn gen_concat(&mut self, args: &[CompiledExpr]) -> SheafResult<(Register, StableHLOType)> {
-        let (tensor_exprs, axis) = if args.len() >= 3
-            && matches!(&args[args.len() - 2], CompiledExpr::Keyword(key) if key == "axis")
-        {
-            let axis = match &args[args.len() - 1] {
-                CompiledExpr::Integer(axis) => *axis,
-                _ => {
-                    return Err(SheafError::Compile {
-                        message: "concat: axis must be an integer".to_string(),
-                        location: crate::core::error::SourceLocation::unknown(),
-                    });
-                }
-            };
-            (&args[..args.len() - 2], axis)
-        } else {
-            (args, 0)
+        let compile_error = |message: String| SheafError::Compile {
+            message,
+            location: crate::core::error::SourceLocation::unknown(),
         };
-
-        if tensor_exprs.is_empty() {
-            return Err(SheafError::Compile {
-                message: "concat expects at least one tensor".to_string(),
-                location: crate::core::error::SourceLocation::unknown(),
-            });
-        }
+        let (tensor_exprs, axis) = concat_arguments(args);
+        let axis = match axis {
+            None => 0,
+            Some(CompiledExpr::Integer(axis)) => *axis,
+            Some(_) => return Err(compile_error("concat: axis must be an integer".to_string())),
+        };
 
         let mut operand_regs = Vec::with_capacity(tensor_exprs.len());
         let mut operand_types = Vec::with_capacity(tensor_exprs.len());
@@ -357,37 +354,12 @@ impl<'a> CodeGenerator<'a> {
             operand_types.push(ty);
         }
 
-        let first_type = &operand_types[0];
-        let rank = first_type.shape().len();
-        let axis = if axis < 0 { axis + rank as i64 } else { axis };
-        if rank == 0 || axis < 0 || axis >= rank as i64 {
-            return Err(SheafError::Compile {
-                message: format!("concat: axis {} is out of bounds for rank {}", axis, rank),
-                location: crate::core::error::SourceLocation::unknown(),
-            });
-        }
-        let axis = axis as usize;
-        for ty in &operand_types[1..] {
-            if ty.shape().len() != rank || ty.element_type() != first_type.element_type() {
-                return Err(SheafError::Compile {
-                    message: "concat: all tensors must have the same rank and dtype".to_string(),
-                    location: crate::core::error::SourceLocation::unknown(),
-                });
-            }
-            if ty
-                .shape()
-                .iter()
-                .zip(first_type.shape())
-                .enumerate()
-                .any(|(dimension, (actual, expected))| {
-                    dimension != axis && actual != expected
-                })
-            {
-                return Err(SheafError::Compile {
-                    message: "concat: non-concatenated dimensions must match".to_string(),
-                    location: crate::core::error::SourceLocation::unknown(),
-                });
-            }
+        let shapes: Vec<&[i64]> = operand_types.iter().map(StableHLOType::shape).collect();
+        let (axis, _) = crate::core::shape::concat_shape(&shapes, axis)
+            .map_err(|error| compile_error(error.to_string()))?;
+        let dtype = operand_types[0].element_type();
+        if operand_types.iter().any(|ty| ty.element_type() != dtype) {
+            return Err(compile_error("concat: all tensors must have the same dtype".to_string()));
         }
 
         Ok(self

@@ -7,6 +7,10 @@
 (defn permuted-sum-shape [x]
   (shape (sum (transpose x [1 0 2]) :axis 2)))
 
+(defn permuted-concat-shape [x]
+  (let [t (transpose x [1 0 2])]
+    (shape (concat t t))))
+
 (defn gathered-mean-shape [x]
   (shape (mean (get x (cast (zeros [2]) :i32)) :axis -1)))
 
@@ -48,11 +52,16 @@
 (defn normalized-heads [x]
   (split-heads (rms-normalize x -1 1e-6) 2))
 
+(defn rope-in-graph [x positions]
+  (merge-heads (rope (split-heads x 2) positions (rope-frequencies 4 10000.0 2))))
+
 (let [x (reshape (sin (float (arange 8))) [2 4])
       wide (reshape (cos (float (arange 16))) [2 8])
+      positions (tensor [0.0 3.0])
       cube (ones [2 3 4])]
   (do
     (guard :range [0.0 0.0] (max-error (float (permuted-sum-shape cube)) (tensor [3 2])))
+    (guard :range [0.0 0.0] (max-error (float (permuted-concat-shape cube)) (tensor [6 2 4])))
     (guard :range [0.0 0.0] (max-error (float (gathered-mean-shape cube)) (tensor [2 3])))
     (guard :range [0.0 0.0] (max-error (float (shape (centered x))) (tensor [4 2])))
     (guard :range [0.0 1e-6]
@@ -73,4 +82,8 @@
                       (reshape (/ wide (sqrt (+ (mean (* wide wide) :axis -1 :keepdims) 1e-6)))
                                [8 2])))
     (guard :range [0.0 0.0] (max-error (float (shape (normalized-heads wide))) (tensor [2 2 4])))
+    (guard :range [0.0 0.0] (max-error (float (shape (rope-in-graph wide positions))) (tensor [2 8])))
+    (guard :range [0.0 1e-5]
+           (max-error (rope-in-graph wide positions)
+                      (merge-heads (rope (split-heads wide 2) positions (tensor [1.0 0.01])))))
     true))

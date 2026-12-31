@@ -639,6 +639,21 @@ pub fn try_infer_shape(
                 output.extend_from_slice(&tensor_shape[1..]);
                 Some(output)
             }
+            "concat" if !args.is_empty() => {
+                let (operands, axis) = crate::lowering::codegen::concat_arguments(args);
+                let axis = match axis {
+                    None => 0,
+                    Some(CompiledExpr::Integer(axis)) => *axis,
+                    Some(_) => return None,
+                };
+                let operand_shapes = operands
+                    .iter()
+                    .map(|operand| try_infer_shape(operand, shapes))
+                    .collect::<Option<Vec<_>>>()?;
+                let operand_shapes: Vec<&[i64]> = operand_shapes.iter().map(Vec::as_slice).collect();
+                // An invalid concat has no shape here, codegen reports the error.
+                crate::core::shape::concat_shape(&operand_shapes, axis).ok().map(|(_, shape)| shape)
+            }
             "slice" if args.len() >= 3 => {
                 let tensor_shape = try_infer_shape(&args[0], shapes)?;
                 if tensor_shape.is_empty() {
@@ -1282,6 +1297,52 @@ mod shape_classifier_tests {
         assert_eq!(reshape(sym("unknown"), &[-2, 12]), None);
         assert_eq!(reshape(sym("unknown"), &[-1, -1]), None);
         assert_eq!(reshape(sym("unknown"), &[i64::MAX, 2]), None);
+    }
+
+    #[test]
+    fn concat_shape_follows_codegen_arguments() {
+        let shapes = HashMap::from([
+            ("x".to_string(), vec![2, 3, 4]),
+            ("y".to_string(), vec![2, 5, 4]),
+            ("z".to_string(), vec![2, 3, 1]),
+        ]);
+        let axis = |n| [CompiledExpr::Keyword("axis".into()), CompiledExpr::Integer(n)];
+        let concat_call = |operands: &[&str], tail: &[CompiledExpr]| {
+            let mut args: Vec<_> = operands.iter().map(|name| sym(name)).collect();
+            args.extend_from_slice(tail);
+            call("concat", args)
+        };
+        let concat = |operands: &[&str], tail: &[CompiledExpr]| {
+            try_infer_shape(&concat_call(operands, tail), &shapes)
+        };
+
+        assert_eq!(concat(&["x", "x"], &[]), Some(vec![4, 3, 4]));
+        assert_eq!(concat(&["x", "y", "x"], &axis(1)), Some(vec![2, 11, 4]));
+        assert_eq!(concat(&["x", "y"], &axis(-2)), Some(vec![2, 8, 4]));
+        assert_eq!(concat(&["x", "z"], &axis(-1)), Some(vec![2, 3, 5]));
+        assert_eq!(concat(&["x"], &axis(2)), Some(vec![2, 3, 4]));
+        let aliased = let_(vec![("w", sym("x"))], concat_call(&["w", "y"], &axis(1)));
+        assert_eq!(try_infer_shape(&aliased, &shapes), Some(vec![2, 8, 4]));
+
+        let row = call("*", vec![sym("z"), sym("x")]);
+        assert_eq!(
+            try_infer_shape(&call("concat", vec![row.clone(), row]), &shapes),
+            Some(vec![4, 3, 4]),
+        );
+
+        // Unknown operands or axis.
+        assert_eq!(concat(&["x", "unknown"], &axis(1)), None);
+        assert_eq!(concat(&["x", "x"], &[CompiledExpr::Keyword("axis".into()), sym("n")]), None);
+        let reshaped = call("reshape", vec![sym("unknown"), CompiledExpr::Vector(vec![
+            CompiledExpr::Integer(-1), CompiledExpr::Integer(4),
+        ])]);
+        assert_eq!(try_infer_shape(&call("concat", vec![reshaped.clone(), reshaped]), &shapes), None);
+
+        // Invalid operations.
+        assert_eq!(concat(&["x", "y"], &axis(0)), None);
+        assert_eq!(concat(&["x", "x"], &axis(3)), None);
+        assert_eq!(concat(&["x", "x"], &axis(-4)), None);
+        assert_eq!(concat(&["x", "z"], &axis(1)), None);
     }
 
     #[test]

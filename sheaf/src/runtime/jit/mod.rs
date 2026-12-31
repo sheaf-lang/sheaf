@@ -1305,6 +1305,43 @@ mod cache_key_tests {
     }
 
     #[test]
+    fn invalid_inlined_concat_is_a_sheaf_error() {
+        let cases = [
+            ("(concat a b :axis -1)", vec![2, 3], vec![3, 3], "non-concatenated dimensions must match"),
+            ("(concat a b :axis -3)", vec![2, 3], vec![2, 3], "axis -3 is out of bounds for rank 2"),
+            ("(concat a b)", vec![2, 3], vec![2, 3, 1], "all tensors must have the same rank"),
+        ];
+        for (join, lhs, rhs, expected) in cases {
+            let source = format!(
+                "(defn join [a b] {join})
+                 (defn bad [x y]
+                   (let [[rows cols] (shape (join x y))]
+                     (reshape (join x y) [cols rows])))
+                 (defn bad-body [x y] (join x y))"
+            );
+            for name in ["bad", "bad-body"] {
+                let outcome = compile_jit_case(
+                    &source, name, &[tensor_f32(lhs.clone(), 1.0), tensor_f32(rhs.clone(), 2.0)],
+                );
+                let diagnostic = match outcome {
+                    JitCompileOutcome::Failed(diagnostic) => diagnostic,
+                    other => panic!("{name} {join}: invalid concat must not compile: {other:?}"),
+                };
+                let error = match &diagnostic {
+                    JitDiagnostic::Unsupported(_, Some(error)) => error.as_ref(),
+                    JitDiagnostic::UserError(error) => error,
+                    other => panic!("{name} {join}: expected a Sheaf diagnostic, got {other:?}"),
+                };
+                // An invalid concat has no static shape, so the destructuring
+                // fails first with its own message.
+                if name == "bad-body" {
+                    assert!(error.short_message().contains(expected), "{name} {join}: {error:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn invalid_reshape_is_a_sheaf_error() {
         let cases = [
             ("[-1 5]", "cannot reshape 24 elements into shape [-1, 5]"),

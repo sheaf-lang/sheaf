@@ -6,6 +6,16 @@
 (defn as-float [mask]
   (where mask 1.0 0.0))
 
+(defn composed-rope [x positions frequencies]
+  (merge-heads (rope x positions frequencies)))
+
+(defn composed-attention [q k v positions frequencies mask]
+  (merge-heads
+    (grouped-attention
+      (rope q positions frequencies)
+      (rope k positions frequencies)
+      v mask 1.0)))
+
 ;; Head 0 rotates a unit vector in pair 0 and (0, 2) in pair 1.
 ;; Head 1 rotates a unit vector in pair 1.
 ;; Pairs 2 and 3 carry values that must pass through untouched.
@@ -22,6 +32,29 @@
             [0.0 0.9950042 7.0 8.0 0.0 0.0998334 9.0 10.0]]
            [[0.2836622 -0.9588511 3.0 4.0 -0.9589243 1.7551651 5.0 6.0]
             [0.0 0.8775826 7.0 8.0 0.0 0.4794255 9.0 10.0]]]))
+
+(def composed-positions (tensor [0.0 1.0 5.0]))
+(def composed-q (reshape (sin (float (arange 48))) [3 4 4]))
+(def composed-k (reshape (cos (* 0.7 (float (arange 24)))) [3 2 4]))
+(def composed-v (reshape (/ (float (arange 18)) 7.0) [3 2 3]))
+
+;; NumPy reference for composed-rope on composed-q, frequencies [1, 0.01].
+(def composed-rope-expected
+  (tensor [[0.00000000 0.84147102 0.90929741 0.14112000 -0.75680250 -0.95892429 -0.27941549 0.65698659
+            0.98935825 0.41211846 -0.54402107 -0.99999022 -0.53657293 0.42016706 0.99060738 0.65028787]
+          [0.47637916 -0.96284813 -0.64802241 0.14025590 0.50071454 0.84507585 0.76343459 -0.83781165
+           -1.13095689 -0.14190874 -0.35000592 0.95500463 0.97777098 -0.65956038 -0.30587631 -0.41065368]
+          [0.66376913 1.02006245 -0.37869573 -0.37767279 0.00286487 -0.69090354 1.03510940 0.93042737
+           -0.66751432 -0.11685303 -0.97448969 -0.83866304 0.86976814 0.84366405 0.23882842 0.16594614]]))
+
+;; NumPy reference for composed-attention with a causal mask.
+(def composed-attention-expected
+  (tensor [[0.00000000 0.14285715 0.28571430 0.00000000 0.14285715 0.28571430
+            0.42857143 0.57142860 0.71428573 0.42857143 0.57142860 0.71428573]
+          [0.18549079 0.32834792 0.47120509 0.36651137 0.50936854 0.65222567
+           0.52069038 0.66354758 0.80640471 1.16721892 1.31007612 1.45293319]
+          [0.69416970 0.83702683 0.97988403 1.07850420 1.22136128 1.36421847
+           1.52215457 1.66501176 1.80786896 1.33774447 1.48060167 1.62345874]]))
 
 (def window-3-expected
   (tensor [[1.0 0.0 0.0 0.0 0.0 0.0]
@@ -40,6 +73,19 @@
       full (rope-frequencies 8 10000.0 4)
       rotated (rope rope-input (tensor [0.0 1.0 5.0]) partial)
       rotated-int (rope rope-input (tensor [0 1 5]) partial)
+
+      ;; rope and attention composed with merge-heads in one function
+      composed-frequencies (rope-frequencies 4 10000.0 2)
+      composed-mask (causal-position-mask composed-positions composed-positions nil)
+      composed-rotated (composed-rope composed-q composed-positions composed-frequencies)
+      composed-attended (composed-attention composed-q composed-k composed-v
+                                            composed-positions composed-frequencies
+                                            composed-mask)
+      separate-attended (merge-heads
+                          (grouped-attention
+                            (rope composed-q composed-positions composed-frequencies)
+                            (rope composed-k composed-positions composed-frequencies)
+                            composed-v composed-mask 1.0))
 
       ;; masks, with keys out of order and an empty slot
       query (tensor [5.0 6.0])
@@ -108,6 +154,15 @@
            (max-error (slice rotated 2 4 :axis -1) (slice rope-input 2 4 :axis -1)))
     (guard :range [0.0 0.0]
            (max-error (slice rotated 6 8 :axis -1) (slice rope-input 6 8 :axis -1)))
+
+    (guard :range [0.0 0.0] (max-error (float (shape composed-rotated)) (tensor [3 16])))
+    (guard :range [0.0 1e-5] (max-error composed-rotated composed-rope-expected))
+    (guard :range [0.0 0.0]
+           (max-error composed-rotated
+                      (merge-heads (rope composed-q composed-positions composed-frequencies))))
+    (guard :range [0.0 0.0] (max-error (float (shape composed-attended)) (tensor [3 12])))
+    (guard :range [0.0 1e-5] (max-error composed-attended composed-attention-expected))
+    (guard :range [0.0 0.0] (max-error composed-attended separate-attended))
 
     ;; causal masks
     (guard :range [0.0 0.0]

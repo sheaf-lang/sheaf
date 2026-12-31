@@ -1,0 +1,82 @@
+;; A Gemma style attention block compiled as one function under
+;; --jit-strict, with rope frequencies computed in the graph.
+;; Reference values come from NumPy.
+
+(defn max-error [a b]
+  (max (abs (- a b))))
+
+(defn block-z [x scale]
+  (scaled-rms-norm x scale -1 1e-6))
+
+(defn block-q [x wq scale positions]
+  (let [z (scaled-rms-norm x scale -1 1e-6)
+        freq (rope-frequencies 4 10000.0 2)]
+    (rope (split-heads (project-f32 z wq) 2) positions freq)))
+
+(defn block-k [x wk scale positions]
+  (let [z (scaled-rms-norm x scale -1 1e-6)
+        freq (rope-frequencies 4 10000.0 2)]
+    (rope (split-heads (project-f32 z wk) 1) positions freq)))
+
+(defn block-v [x wv scale]
+  (split-heads (project-f32 (scaled-rms-norm x scale -1 1e-6) wv) 1))
+
+(defn attention-block [x wq wk wv scale positions]
+  (let [z (scaled-rms-norm x scale -1 1e-6)
+        freq (rope-frequencies 4 10000.0 2)
+        q (split-heads (project-f32 z wq) 2)
+        k (split-heads (project-f32 z wk) 1)
+        v (split-heads (project-f32 z wv) 1)
+        q (rope q positions freq)
+        k (rope k positions freq)
+        mask (causal-position-mask positions positions nil)]
+    (merge-heads
+      (grouped-attention q k v mask 1.0))))
+
+(def expected-z
+  (tensor [[0.00000000 0.54815744 1.11504473 1.60461541 1.92132610 1.98703111 1.75633408 1.22767278]
+   [0.25067342 -0.28596811 -0.88251550 -1.44475658 -1.87159934 -2.07213728 -1.98243785 -1.57917492]
+   [-0.49793740 0.01050684 0.61889755 1.23778224 1.76353058 2.09504927 2.15151615 1.88818518]]))
+(def expected-q
+  (tensor [[[0.88522132 0.20856235 -0.61944984 -0.99792870]
+   [-0.65221299 0.16681220 0.86478216 0.93518168]]
+   [[-0.99218676 -0.16961482 -0.36370849 0.97173559]
+   [1.05299038 -0.19728433 0.03929711 -0.89781819]]
+   [[-0.39271415 0.15124636 -0.92169216 -0.91209823]
+   [0.65284400 0.19833816 0.74836334 0.83919002]]]))
+(def expected-k
+  (tensor [[[0.93755141 -0.19045968 -0.83624063 0.63527927]]
+   [[-1.16236728 0.27920512 -0.35818060 -0.68690051]]
+   [[-0.42564011 -0.38296114 -1.05676170 0.70552491]]]))
+(def expected-v
+  (tensor [[[2.50141343 -0.95188599 -2.89975614 -0.26159622]]
+   [[-2.34556992 1.12066413 2.81454245 0.05715808]]
+   [[2.11500888 -1.25790714 -2.64141451 0.15253504]]]))
+(def expected-block
+  (tensor [[2.50141343 -0.95188599 -2.89975614 -0.26159622 2.50141343 -0.95188599 -2.89975614 -0.26159622]
+   [-0.56679143 0.36006577 0.71747079 -0.05982051 1.28910038 -0.43350592 -1.47051278 -0.18187034]
+   [-0.71157056 0.31201075 0.84213999 0.04040575 1.98071384 -0.84190838 -2.33303341 -0.13441322]]))
+
+(let [x (reshape (sin (* (float (arange 24)) 0.37)) [3 8])
+      wq (* 0.1 (reshape (cos (* (float (arange 64)) 0.11)) [8 8]))
+      wk (* 0.1 (reshape (sin (+ (* (float (arange 32)) 0.23) 0.5)) [4 8]))
+      wv (* 0.3 (reshape (cos (- (* (float (arange 32)) 0.17) 0.2)) [4 8]))
+      scale (+ 1.0 (* 0.1 (float (arange 8))))
+      positions (tensor [0.0 1.0 5.0])
+      z (block-z x scale)
+      q (block-q x wq scale positions)
+      k (block-k x wk scale positions)
+      v (block-v x wv scale)
+      out (attention-block x wq wk wv scale positions)]
+  (do
+    (guard :range [0.0 0.0] (max-error (float (shape z)) (tensor [3 8])))
+    (guard :range [0.0 1e-5] (max-error z expected-z))
+    (guard :range [0.0 0.0] (max-error (float (shape q)) (tensor [3 2 4])))
+    (guard :range [0.0 1e-5] (max-error q expected-q))
+    (guard :range [0.0 0.0] (max-error (float (shape k)) (tensor [3 1 4])))
+    (guard :range [0.0 1e-5] (max-error k expected-k))
+    (guard :range [0.0 0.0] (max-error (float (shape v)) (tensor [3 1 4])))
+    (guard :range [0.0 1e-5] (max-error v expected-v))
+    (guard :range [0.0 0.0] (max-error (float (shape out)) (tensor [3 8])))
+    (guard :range [0.0 1e-5] (max-error out expected-block))
+    true))

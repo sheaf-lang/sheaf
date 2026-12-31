@@ -234,6 +234,22 @@ sheaf_program_test(
 )
 
 sheaf_program_test(
+    name = "regression_jit_concat_shape",
+    jit_strict = True,
+    script = "jit_concat_shape.shf",
+    size = "small",
+)
+
+sheaf_program_test(
+    name = "regression_jit_concat_shape_metal",
+    device = "metal",
+    jit_strict = True,
+    script = "jit_concat_shape.shf",
+    size = "small",
+    tags_extra = ["manual"],
+)
+
+sheaf_program_test(
     name = "regression_jit_reshape_shape",
     jit_strict = True,
     script = "jit_reshape_shape.shf",
@@ -245,6 +261,22 @@ sheaf_program_test(
     device = "metal",
     jit_strict = True,
     script = "jit_reshape_shape.shf",
+    size = "small",
+    tags_extra = ["manual"],
+)
+
+sheaf_program_test(
+    name = "regression_jit_attention_block",
+    jit_strict = True,
+    script = "jit_attention_block.shf",
+    size = "small",
+)
+
+sheaf_program_test(
+    name = "regression_jit_attention_block_metal",
+    device = "metal",
+    jit_strict = True,
+    script = "jit_attention_block.shf",
     size = "small",
     tags_extra = ["manual"],
 )
@@ -370,8 +402,10 @@ test_suite(
         ":regression_clevr_training",
         ":regression_dict_results",
         ":regression_hydra",
+        ":regression_jit_attention_block",
         ":regression_jit_broadcast_shape",
         ":regression_jit_buffer_cache",
+        ":regression_jit_concat_shape",
         ":regression_jit_immutability",
         ":regression_jit_nil",
         ":regression_jit_reduction_shape",
