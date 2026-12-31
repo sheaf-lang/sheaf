@@ -1,9 +1,9 @@
 """Repository rule fetching the Bazel-native IREE runtime pinned by Cargo.toml."""
 
 _IREE_SOURCES = {
-    "3.12.0": struct(
-        commit = "2b05c5dbb2f2ecb27c0d3941e80ee8d2f16e890d",
-        sha256 = "8920c8457d71a48322b7258bc0776d734f2e44a87c3b68031bbfb19299cd3ee5",
+    "3.13.0": struct(
+        commit = "89ece87b89852100c0a4ac3d515e14842d090967",
+        sha256 = "a79d6d63bad382bf8f35da00009d2acae6ecdfe086d174e15b10d5ff9e85548f",
     ),
 }
 

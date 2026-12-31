@@ -72,6 +72,21 @@ sheaf_integration_test(
     tags = ["manual", "metal"],
 )
 sheaf_integration_test(
+    name = "reduction_identity_tests",
+    data = ["@iree_compiler//:iree-compile"],
+    env = {"IREE_COMPILE": "$(rootpath @iree_compiler//:iree-compile)"},
+)
+sheaf_integration_test(
+    name = "reduction_identity_tests_metal",
+    src = "reduction_identity_tests.rs",
+    data = ["@iree_compiler//:iree-compile"],
+    env = {
+        "IREE_COMPILE": "$(rootpath @iree_compiler//:iree-compile)",
+        "SHEAF_REDUCTION_DEVICE": "metal",
+    },
+    tags = ["manual", "metal"],
+)
+sheaf_integration_test(
     name = "nanogpt_state_tests",
     data = [
         "//sheaf:bin",
@@ -424,6 +439,7 @@ test_suite(
         ":parser_tests",
         ":polymorphic_jit_reuse",
         ":prng_tests",
+        ":reduction_identity_tests",
         ":shared_session",
         ":tokenizer_tests",
         ":unit",
