@@ -234,6 +234,22 @@ sheaf_program_test(
 )
 
 sheaf_program_test(
+    name = "regression_jit_reshape_shape",
+    jit_strict = True,
+    script = "jit_reshape_shape.shf",
+    size = "small",
+)
+
+sheaf_program_test(
+    name = "regression_jit_reshape_shape_metal",
+    device = "metal",
+    jit_strict = True,
+    script = "jit_reshape_shape.shf",
+    size = "small",
+    tags_extra = ["manual"],
+)
+
+sheaf_program_test(
     name = "regression_jit_reduction_shape",
     jit_strict = True,
     script = "jit_reduction_shape.shf",
@@ -359,6 +375,7 @@ test_suite(
         ":regression_jit_immutability",
         ":regression_jit_nil",
         ":regression_jit_reduction_shape",
+        ":regression_jit_reshape_shape",
         ":regression_jit_shape_destructure",
         ":regression_macros",
         ":regression_mlp",

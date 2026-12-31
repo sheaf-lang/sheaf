@@ -166,6 +166,82 @@ pub fn arange_shape(start: Option<i64>, end: i64) -> Result<Vec<i64>, RangeError
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReshapeError {
+    InvalidDimension(i64),
+    MultipleInferred,
+    AmbiguousInferred,
+    ElementCountMismatch { elements: i64, target: Vec<i64> },
+    Overflow,
+}
+
+impl std::fmt::Display for ReshapeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidDimension(dimension) => {
+                write!(f, "reshape: invalid dimension {dimension}, only -1 may be negative")
+            }
+            Self::MultipleInferred => write!(f, "reshape: only one dimension can be -1"),
+            Self::AmbiguousInferred => {
+                write!(f, "reshape: -1 cannot be inferred when another dimension is 0")
+            }
+            Self::ElementCountMismatch { elements, target } => {
+                write!(f, "reshape: cannot reshape {elements} elements into shape {target:?}")
+            }
+            Self::Overflow => write!(f, "reshape: number of elements overflows"),
+        }
+    }
+}
+
+/// Check a reshape target on its own and return the position of its -1, if any.
+///
+/// With a -1, the other dimensions must be non-zero, otherwise any size
+/// would fit an empty tensor.
+pub fn reshape_target(target: &[i64]) -> Result<Option<usize>, ReshapeError> {
+    let mut inferred = None;
+    for (index, &dimension) in target.iter().enumerate() {
+        if dimension == -1 {
+            if inferred.replace(index).is_some() {
+                return Err(ReshapeError::MultipleInferred);
+            }
+        } else if dimension < 0 {
+            return Err(ReshapeError::InvalidDimension(dimension));
+        }
+    }
+    let known = target
+        .iter()
+        .filter(|&&dimension| dimension != -1)
+        .try_fold(1i64, |count, &dimension| count.checked_mul(dimension).ok_or(ReshapeError::Overflow))?;
+    if inferred.is_some() && known == 0 {
+        return Err(ReshapeError::AmbiguousInferred);
+    }
+    Ok(inferred)
+}
+
+/// Return the shape produced by reshaping a tensor of shape `input` to `target`.
+///
+/// A single -1 in `target` takes the size that keeps the number of elements.
+pub fn reshape_shape(input: &[i64], target: &[i64]) -> Result<Vec<i64>, ReshapeError> {
+    let inferred = reshape_target(target)?;
+    let elements = input.iter().try_fold(1i64, |count, &dimension| {
+        if dimension < 0 {
+            return Err(ReshapeError::InvalidDimension(dimension));
+        }
+        count.checked_mul(dimension).ok_or(ReshapeError::Overflow)
+    })?;
+    let mismatch = || ReshapeError::ElementCountMismatch { elements, target: target.to_vec() };
+    // reshape_target already checked that this product does not overflow.
+    let known: i64 = target.iter().filter(|&&dimension| dimension != -1).product();
+    let mut shape = target.to_vec();
+    match inferred {
+        Some(index) if elements % known == 0 => shape[index] = elements / known,
+        Some(_) => return Err(mismatch()),
+        None if known != elements => return Err(mismatch()),
+        None => {}
+    }
+    Ok(shape)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BroadcastError, broadcast_shapes};
@@ -201,6 +277,36 @@ mod tests {
         assert_eq!(arange_shape(Some(3), 1), Err(RangeError::Empty { start: 3, end: 1 }));
         assert_eq!(arange_shape(Some(i64::MIN), i64::MAX), Err(RangeError::Overflow));
         assert_eq!(arange_shape(Some(i64::MAX), i64::MIN), Err(RangeError::Overflow));
+    }
+
+    #[test]
+    fn reshape_infers_one_dimension() {
+        use super::{ReshapeError, reshape_shape, reshape_target};
+        assert_eq!(reshape_shape(&[2, 3, 4], &[-1, 4]), Ok(vec![6, 4]));
+        assert_eq!(reshape_shape(&[2, 3, 4], &[4, 6]), Ok(vec![4, 6]));
+        assert_eq!(reshape_shape(&[3, 2], &[3, 1, -1]), Ok(vec![3, 1, 2]));
+        assert_eq!(reshape_shape(&[], &[1, 1]), Ok(vec![1, 1]));
+        assert_eq!(reshape_shape(&[], &[-1]), Ok(vec![1]));
+        assert_eq!(reshape_shape(&[1, 1], &[]), Ok(vec![]));
+        assert_eq!(reshape_shape(&[0, 4], &[-1, 2]), Ok(vec![0, 2]));
+        assert_eq!(reshape_shape(&[0, 4], &[2, 0, 3]), Ok(vec![2, 0, 3]));
+        assert_eq!(reshape_target(&[2, -1]), Ok(Some(1)));
+        assert_eq!(reshape_target(&[2, 0]), Ok(None));
+
+        let mismatch = |elements, target: &[i64]| Err(ReshapeError::ElementCountMismatch {
+            elements, target: target.to_vec(),
+        });
+        assert_eq!(reshape_shape(&[2, 3, 4], &[-1, 5]), mismatch(24, &[-1, 5]));
+        assert_eq!(reshape_shape(&[2, 3, 4], &[5, 5]), mismatch(24, &[5, 5]));
+        assert_eq!(reshape_shape(&[0, 4], &[1]), mismatch(0, &[1]));
+        assert_eq!(reshape_shape(&[1], &[-1, -1]), Err(ReshapeError::MultipleInferred));
+        assert_eq!(reshape_shape(&[6], &[-2, 3]), Err(ReshapeError::InvalidDimension(-2)));
+        assert_eq!(reshape_shape(&[0, 4], &[0, -1]), Err(ReshapeError::AmbiguousInferred));
+        assert_eq!(reshape_shape(&[6], &[-1, 0]), Err(ReshapeError::AmbiguousInferred));
+        assert_eq!(reshape_shape(&[-1, 4], &[4, -1]), Err(ReshapeError::InvalidDimension(-1)));
+        assert_eq!(reshape_shape(&[1], &[i64::MAX, 2, 0]), Err(ReshapeError::Overflow));
+        assert_eq!(reshape_shape(&[i64::MAX, 2], &[-1]), Err(ReshapeError::Overflow));
+        assert_eq!(reshape_shape(&[1], &[i64::MAX, 2, -1]), Err(ReshapeError::Overflow));
     }
 
     #[test]

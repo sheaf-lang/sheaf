@@ -558,19 +558,14 @@ pub fn try_infer_shape(
                 }
             },
             "reshape" if args.len() == 2 => {
-                if let CompiledExpr::Vector(elems) = &args[1] {
-                    elems
-                        .iter()
-                        .map(|e| {
-                            if let CompiledExpr::Integer(n) = e {
-                                Some(*n)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect()
-                } else {
-                    None
+                let target = literal_dimensions(&args[1])?;
+                // An invalid reshape has no shape here, codegen reports the error.
+                match operand_shape(&args[0], shapes) {
+                    Some(input) => crate::core::shape::reshape_shape(&input, &target).ok(),
+                    None => match crate::core::shape::reshape_target(&target) {
+                        Ok(None) => Some(target),
+                        _ => None,
+                    },
                 }
             }
             "sum" | "mean" if !args.is_empty() => {
@@ -1227,6 +1222,66 @@ mod shape_classifier_tests {
         }
         let ramp = call("float", vec![call("arange", vec![int(4)])]);
         assert_eq!(infer("*", vec![sym("x"), ramp]), Some(vec![2, 3, 4]));
+    }
+
+    #[test]
+    fn reshape_shape_follows_codegen() {
+        let shapes = HashMap::from([
+            ("x".to_string(), vec![2, 3, 4]),
+            ("empty".to_string(), vec![0, 4]),
+            ("flat".to_string(), vec![-1, 4]),
+        ]);
+        let dims = |dimensions: &[i64]| {
+            CompiledExpr::Vector(dimensions.iter().map(|&n| CompiledExpr::Integer(n)).collect())
+        };
+        let reshape = |operand: CompiledExpr, dimensions: &[i64]| {
+            try_infer_shape(&call("reshape", vec![operand, dims(dimensions)]), &shapes)
+        };
+
+        assert_eq!(reshape(sym("x"), &[-1, 4]), Some(vec![6, 4]));
+        assert_eq!(reshape(sym("x"), &[4, -1]), Some(vec![4, 6]));
+        assert_eq!(reshape(sym("x"), &[2, 1, -1, 3]), Some(vec![2, 1, 4, 3]));
+        assert_eq!(reshape(sym("x"), &[-1]), Some(vec![24]));
+        assert_eq!(reshape(sym("x"), &[24]), Some(vec![24]));
+        assert_eq!(reshape(sym("empty"), &[-1, 2]), Some(vec![0, 2]));
+        assert_eq!(reshape(sym("empty"), &[2, 0, 5]), Some(vec![2, 0, 5]));
+        assert_eq!(reshape(CompiledExpr::Float(2.0), &[1, -1]), Some(vec![1, 1]));
+        assert_eq!(reshape(CompiledExpr::Float(2.0), &[]), Some(vec![]));
+        let nested = call("reshape", vec![sym("x"), dims(&[-1, 2])]);
+        assert_eq!(reshape(nested, &[3, -1]), Some(vec![3, 8]));
+        let location = crate::core::error::SourceLocation::unknown;
+        let quoted = CompiledExpr::Quoted(Box::new(crate::core::ast::SheafValue::Vector(
+            vec![
+                crate::core::ast::SheafValue::Integer(-1, location()),
+                crate::core::ast::SheafValue::Integer(8, location()),
+            ],
+            location(),
+        )));
+        assert_eq!(try_infer_shape(&call("reshape", vec![sym("x"), quoted]), &shapes), Some(vec![3, 8]));
+
+        // The scalar binding shadows the outer tensor shape.
+        let shadowed = let_(
+            vec![("x", call("sum", vec![sym("x")]))],
+            call("reshape", vec![sym("x"), dims(&[-1, 4])]),
+        );
+        assert_eq!(try_infer_shape(&shadowed, &shapes), None);
+
+        // Without -1 the result does not depend on the operand.
+        assert_eq!(reshape(sym("unknown"), &[4, 6]), Some(vec![4, 6]));
+        // Unknown shapes.
+        assert_eq!(reshape(sym("unknown"), &[-1, 4]), None);
+        assert_eq!(reshape(sym("flat"), &[-1, 4]), None);
+        let symbolic = CompiledExpr::Vector(vec![sym("n"), CompiledExpr::Integer(4)]);
+        assert_eq!(try_infer_shape(&call("reshape", vec![sym("x"), symbolic]), &shapes), None);
+        // Invalid operations.
+        assert_eq!(reshape(sym("x"), &[-1, 5]), None);
+        assert_eq!(reshape(sym("x"), &[5, 5]), None);
+        assert_eq!(reshape(sym("x"), &[-1, -1]), None);
+        assert_eq!(reshape(sym("x"), &[-2, 12]), None);
+        assert_eq!(reshape(sym("empty"), &[0, -1]), None);
+        assert_eq!(reshape(sym("unknown"), &[-2, 12]), None);
+        assert_eq!(reshape(sym("unknown"), &[-1, -1]), None);
+        assert_eq!(reshape(sym("unknown"), &[i64::MAX, 2]), None);
     }
 
     #[test]

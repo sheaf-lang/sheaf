@@ -1,0 +1,67 @@
+;; Static shapes of reshape results with -1, checked under --jit-strict.
+
+(defn max-error [a b]
+  (max (abs (- a b))))
+
+(defn inspect [x]
+  (let [[T D] (shape (reshape x [-1 4]))]
+    (reshape x [D T])))
+
+(defn flat-shape [x]
+  (shape (reshape x [-1 4])))
+
+(defn flat-rows [x]
+  (get (shape (reshape x [-1 4])) 0))
+
+;; A -1 left in T would give negative values here.
+(defn scaled-rows [x]
+  (let [[T D] (shape (reshape x [-1 4]))]
+    (* (float T) (ones [D]))))
+
+(defn middle [x]
+  (let [[A B C] (shape (reshape x [2 -1 4]))]
+    (reshape x [C (* A B)])))
+
+(defn nested [x]
+  (let [[R C] (shape (reshape (reshape x [-1 2]) [3 -1]))]
+    (reshape x [C R])))
+
+(defn quoted [x]
+  (let [[R C] (shape (reshape x '[-1 8]))]
+    (reshape x [C R])))
+
+(defn empty-rows [x]
+  (let [[R C] (shape (reshape x [-1 2]))]
+    (+ (zeros [C R]) 1.0)))
+
+(defn scalar-row [x]
+  (let [[R C] (shape (reshape 2.0 [1 -1]))]
+    (+ x (float R) (float C))))
+
+(defn angles [x positions frequencies]
+  (let [a (reshape (* (reshape (float positions) [-1 1]) frequencies) [(len x) 1 -1])
+        [T one F] (shape a)]
+    (reshape a [F (* T one)])))
+
+(let [x (reshape (float (arange 24)) [2 3 4])
+      positions (tensor [0.0 1.0 5.0])
+      frequencies (tensor [1.0 0.01])
+      heads (ones [3 4 4])]
+  (do
+    (guard :range [0.0 0.0] (max-error (float (shape (inspect x))) (tensor [4 6])))
+    (guard :range [0.0 0.0] (max-error (inspect x) (reshape x [4 6])))
+    (guard :range [0.0 0.0] (max-error (float (flat-shape x)) (tensor [6 4])))
+    (guard :range [0.0 0.0] (max-error (tensor [(float (flat-rows x))]) (tensor [6.0])))
+    (guard :range [0.0 0.0] (max-error (scaled-rows x) (tensor [6.0 6.0 6.0 6.0])))
+    (guard :range [0.0 0.0] (max-error (float (shape (middle x))) (tensor [4 6])))
+    (guard :range [0.0 0.0] (max-error (middle x) (reshape x [4 6])))
+    (guard :range [0.0 0.0] (max-error (float (shape (nested x))) (tensor [8 3])))
+    (guard :range [0.0 0.0] (max-error (nested x) (reshape x [8 3])))
+    (guard :range [0.0 0.0] (max-error (float (shape (quoted x))) (tensor [8 3])))
+    (guard :range [0.0 0.0] (max-error (float (shape (empty-rows (zeros [0 4])))) (tensor [2 0])))
+    (guard :range [0.0 0.0] (max-error (scalar-row (tensor [1.0 2.0])) (tensor [3.0 4.0])))
+    (guard :range [0.0 0.0] (max-error (float (shape (angles heads positions frequencies))) (tensor [2 3])))
+    (guard :range [0.0 1e-6]
+           (max-error (angles heads positions frequencies)
+                      (tensor [[0.0 0.0 1.0] [0.01 5.0 0.05]])))
+    true))

@@ -128,14 +128,12 @@ impl<'a> CodeGenerator<'a> {
                 location: crate::core::error::SourceLocation::unknown(),
             });
         };
-        let mut new_shape = self.parse_shape_vec("reshape", shape_elems)?;
-        if let Some(neg_idx) = new_shape.iter().position(|&d| d < 0) {
-            let input_size: i64 = operand_ty.shape().iter().product();
-            let known_size: i64 = new_shape.iter().filter(|&&d| d > 0).product();
-            if known_size > 0 {
-                new_shape[neg_idx] = input_size / known_size;
-            }
-        }
+        let target = self.parse_shape_vec("reshape", shape_elems)?;
+        let new_shape = crate::core::shape::reshape_shape(operand_ty.shape(), &target)
+            .map_err(|error| SheafError::InvalidShapeDimension {
+                message: error.to_string(),
+                location: crate::core::error::SourceLocation::unknown(),
+            })?;
         let (reg, ty) = self.emitter.emit_reshape(
             &operand_reg,
             &operand_ty,

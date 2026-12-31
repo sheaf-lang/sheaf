@@ -1305,6 +1305,44 @@ mod cache_key_tests {
     }
 
     #[test]
+    fn invalid_reshape_is_a_sheaf_error() {
+        let cases = [
+            ("[-1 5]", "cannot reshape 24 elements into shape [-1, 5]"),
+            ("[5 5]", "cannot reshape 24 elements into shape [5, 5]"),
+            ("[-1 -1]", "only one dimension can be -1"),
+            ("[-2 12]", "invalid dimension -2"),
+            ("[0 -1]", "-1 cannot be inferred when another dimension is 0"),
+        ];
+        for (target, expected) in cases {
+            let source = format!(
+                "(defn flatten [a] (reshape a {target}))
+                 (defn bad [x]
+                   (let [[rows cols] (shape (flatten x))]
+                     (reshape x [cols rows])))
+                 (defn bad-body [x] (flatten x))"
+            );
+            for name in ["bad", "bad-body"] {
+                let outcome = compile_jit_case(&source, name, &[tensor_f32(vec![2, 3, 4], 1.0)]);
+                let diagnostic = match outcome {
+                    JitCompileOutcome::Failed(diagnostic) => diagnostic,
+                    other => panic!("{name} {target}: invalid reshape must not compile: {other:?}"),
+                };
+                let error = match &diagnostic {
+                    JitDiagnostic::Unsupported(_, Some(error)) => error.as_ref(),
+                    JitDiagnostic::UserError(error) => error,
+                    other => panic!("{name} {target}: expected a Sheaf diagnostic, got {other:?}"),
+                };
+                // An invalid reshape has no static shape, so the destructuring
+                // fails first with its own message.
+                if name == "bad-body" {
+                    assert!(matches!(diagnostic, JitDiagnostic::UserError(_)), "{target}: {diagnostic:?}");
+                    assert!(error.short_message().contains(expected), "{target}: {error:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn invalid_reduction_and_range_are_sheaf_errors() {
         let cases = [
             ("(sum x :axis 2)", "sum: axis 2 is out of bounds for rank 2"),
