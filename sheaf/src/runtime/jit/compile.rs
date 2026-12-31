@@ -53,16 +53,14 @@ impl JitCompiler {
             return reason.clone().into();
         }
 
-        // (1) Success cache hit: the module is already loaded into the shared
-        // session; return its signature without recompiling.
+        // Reuse a module already loaded in the shared session.
         if let Some(info) = self.module_for_key(&cache_key, func_def) {
             JIT_CATALOG_HITS.fetch_add(1, Ordering::Relaxed);
             return JitCompileOutcome::Compiled(info.sig);
         }
         JIT_CATALOG_MISSES.fetch_add(1, Ordering::Relaxed);
 
-        // (2) Failure cache hit: this exact (fn, shape) was tried before and
-        // the compile failed. Don't retry.
+        // Skip variants that failed to compile.
         if let Some(reason) = self.failed_keys.get(&cache_key) {
             return reason.clone().into();
         }
@@ -293,22 +291,7 @@ impl JitCompiler {
         body = lower_inlined_gets(&body, &param_index_maps);
         body = static_inputs::apply(&body, &func_def.params, &static_inputs);
 
-        let mut param_shapes: HashMap<String, Vec<i64>> = func_def
-            .params
-            .iter()
-            .zip(signature.param_types.iter())
-            .filter_map(|(param, ty)| {
-                let shape = ty.shape();
-                if shape.is_empty() {
-                    None
-                } else {
-                    Some((param.clone(), shape.to_vec()))
-                }
-            })
-            .collect();
-        for (param, ty) in func_def.params.iter().zip(signature.param_types.iter()) {
-            super::support::inject_tuple_shapes(param, ty, &[], &mut param_shapes);
-        }
+        let param_shapes = super::support::parameter_shapes(&func_def.params, &signature.param_types);
         let filtered_constants = filter_constants_for_shape_positions(&constants, &body);
 
         let arity_err: std::cell::Cell<Option<SheafError>> = std::cell::Cell::new(None);

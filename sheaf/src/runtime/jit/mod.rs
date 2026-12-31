@@ -1329,6 +1329,18 @@ mod cache_key_tests {
     }
 
     #[test]
+    fn scalar_broadcast_shape_does_not_make_shape_of_scalar_valid() {
+        let source = "(defn inspect [x s] (shape s))";
+        let outcome = compile_jit_case(source, "inspect", &[tensor_f32(vec![2, 3], 1.0), Value::Float(2.0)]);
+        let error = match outcome {
+            JitCompileOutcome::Failed(JitDiagnostic::UserError(error)) => error,
+            JitCompileOutcome::Failed(JitDiagnostic::Unsupported(_, Some(error))) => *error,
+            other => panic!("expected a Sheaf error for a scalar shape, got {other:?}"),
+        };
+        assert!(error.short_message().contains("cannot query shape of scalar"), "{error:?}");
+    }
+
+    #[test]
     fn indexed_parameter_shape_compiles() {
         for index in [0, -2] {
             let source = format!(

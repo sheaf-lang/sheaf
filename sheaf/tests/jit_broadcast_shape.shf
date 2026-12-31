@@ -1,0 +1,108 @@
+;; Static shapes of broadcasting operations, checked under --jit-strict.
+
+(defn max-error [a b]
+  (max (abs (- a b))))
+
+(defn product-shape [a b]
+  (shape (* a b)))
+
+(defn product-rows [a b]
+  (let [[rows cols] (shape (* a b))]
+    (reshape (* a b) [cols rows])))
+
+(defn sum-of-three [a b c]
+  (let [[d0 d1 d2] (shape (+ a b c))]
+    (reshape (+ a b c) [d2 (* d0 d1)])))
+
+(defn scaled-by-field [x p]
+  (product-rows x (get p :scale)))
+
+(defn scaled-shape [x scale p]
+  (shape (* x scale (get p :factor))))
+
+(defn scaled [x]
+  (let [[rows cols] (shape (- 1.0 (/ (* 2.0 x) 4)))]
+    (reshape (- 1.0 (/ (* 2.0 x) 4)) [cols rows])))
+
+(defn rotated [a b]
+  (let [[rows cols] (shape (* (sin a) (cos b)))]
+    (zeros [cols rows])))
+
+(defn masked [m x]
+  (let [[rows cols] (shape (where (> m 0.0) x -1.0))]
+    (reshape (where (> m 0.0) x -1.0) [cols rows])))
+
+(defn largest [a b]
+  (let [[rows cols] (shape (maximum a b))]
+    (reshape (maximum a b) [cols rows])))
+
+(defn compared-size [a b]
+  (let [[rows cols] (shape (< a b))]
+    (zeros [cols rows])))
+
+(defn ranked [a b]
+  (let [[d0 d1 d2] (shape (- a b))]
+    (reshape (- a b) [d2 d1 d0])))
+
+(let [c (tensor [[1.0 2.0 3.0]])
+      x (tensor [[10.0 20.0 30.0] [40.0 50.0 60.0]])
+      column (tensor [[1.0] [2.0]])
+      row (tensor [[10.0 20.0 30.0]])
+      p (reshape (float (arange 2)) [2 1 1])
+      q (reshape (float (arange 3)) [1 3 1])
+      r (reshape (float (arange 4)) [1 1 4])
+      m (tensor [[1.0] [-1.0]])
+      v (tensor [1.0 2.0 3.0])
+      w (reshape (float (arange 8)) [4 2 1])]
+  (do
+    ;; [1 3] x [2 3] in both orders
+    (guard :range [0.0 0.0] (max-error (float (product-shape c x)) (tensor [2 3])))
+    (guard :range [0.0 0.0] (max-error (float (product-shape x c)) (tensor [2 3])))
+    (guard :range [0.0 0.0] (max-error (float (shape (product-rows c x))) (tensor [3 2])))
+    (guard :range [0.0 0.0] (max-error (float (shape (product-rows x c))) (tensor [3 2])))
+    (guard :range [0.0 0.0]
+           (max-error (product-rows c x) (tensor [[10.0 40.0] [90.0 40.0] [100.0 180.0]])))
+
+    ;; [2 1] x [1 3] gives a shape that no operand has
+    (guard :range [0.0 0.0] (max-error (float (product-shape column row)) (tensor [2 3])))
+    (guard :range [0.0 0.0]
+           (max-error (product-rows column row)
+                      (tensor [[10.0 20.0] [30.0 20.0] [40.0 60.0]])))
+
+    ;; three operands
+    (guard :range [0.0 0.0] (max-error (float (shape (sum-of-three p q r))) (tensor [4 6])))
+    (guard :range [0.0 0.0]
+           (max-error (sum-of-three p q r) (reshape (+ p q r) [4 6])))
+
+    ;; Scalar parameters and dictionary fields have rank zero.
+    (guard :range [0.0 0.0]
+           (max-error (product-rows x 2.0) (tensor [[20.0 40.0] [60.0 80.0] [100.0 120.0]])))
+    (guard :range [0.0 0.0]
+           (max-error (scaled-by-field x {:scale 0.5}) (tensor [[5.0 10.0] [15.0 20.0] [25.0 30.0]])))
+
+    ;; The field :scale must not supply the shape of the parameter scale.
+    (guard :range [0.0 0.0]
+           (max-error (float (scaled-shape row 2.0 {:scale x :factor 0.5})) (tensor [1 3])))
+
+    ;; scalar literals
+    (guard :range [0.0 0.0] (max-error (float (shape (scaled x))) (tensor [3 2])))
+    (guard :range [0.0 0.0]
+           (max-error (scaled x) (tensor [[-4.0 -9.0] [-14.0 -19.0] [-24.0 -29.0]])))
+
+    ;; unary operations
+    (guard :range [0.0 0.0] (max-error (float (shape (rotated column row))) (tensor [3 2])))
+
+    ;; where, comparisons and maximum
+    (guard :range [0.0 0.0] (max-error (float (shape (masked m row))) (tensor [3 2])))
+    (guard :range [0.0 0.0]
+           (max-error (masked m row) (tensor [[10.0 20.0] [30.0 -1.0] [-1.0 -1.0]])))
+    (guard :range [0.0 0.0] (max-error (float (shape (largest column v))) (tensor [3 2])))
+    (guard :range [0.0 0.0]
+           (max-error (largest column v) (tensor [[1.0 2.0] [3.0 2.0] [2.0 3.0]])))
+    (guard :range [0.0 0.0] (max-error (float (shape (compared-size column v))) (tensor [3 2])))
+
+    ;; operands of different ranks
+    (guard :range [0.0 0.0] (max-error (float (shape (ranked w v))) (tensor [3 2 4])))
+    (guard :range [0.0 0.0]
+           (max-error (ranked w v) (reshape (- w v) [3 2 4])))
+    true))

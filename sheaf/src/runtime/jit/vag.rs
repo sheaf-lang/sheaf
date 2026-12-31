@@ -4,7 +4,7 @@
 //! JIT compilation of value-and-grad closures.
 
 use super::support::{
-    inject_tuple_shapes, log_remaining_reduces, log_unresolved_shapes, manifest_hash_matches,
+    log_remaining_reduces, log_unresolved_shapes, manifest_hash_matches,
     outermost_call_name, update_manifest,
 };
 use super::*;
@@ -71,7 +71,7 @@ impl JitCompiler {
             _ => return Err(JitDiagnostic::UserError(crate::interpreter::env::runtime_error("value-and-grad expects a function"))),
         };
 
-        // Include wrt_arg type so shape changes (e.g. after grow-hydra) cause a cache miss.
+        // Include the differentiated argument's type in the cache key.
         let wrt_type_str = value_to_stablehlo_type(wrt_arg)
             .map(|t| t.to_mlir())
             .unwrap_or_default();
@@ -296,26 +296,10 @@ impl JitCompiler {
         body = lower_inlined_gets(&body, &param_index_maps);
 
         body = static_inputs::apply(&body, &all_param_names, &capture_static_inputs);
-        // Filter constants: only bake scalars used in shape-bearing positions
-        // (see the main JIT path above for rationale).
+        // Specialize shape-dependent scalars; keep other scalar inputs dynamic.
         let filtered_vag_constants = filter_constants_for_shape_positions(&constants, &body);
 
-        let mut param_shapes: HashMap<String, Vec<i64>> = all_param_names
-            .iter()
-            .zip(sig.param_types.iter())
-            .filter_map(|(p, ty)| {
-                let shape = ty.shape();
-                if shape.is_empty() {
-                    None
-                } else {
-                    Some((p.clone(), shape.to_vec()))
-                }
-            })
-            .collect();
-        // Inject shapes of GetTupleElement leaves for shape inference
-        for (param_name, param_ty) in all_param_names.iter().zip(sig.param_types.iter()) {
-            inject_tuple_shapes(param_name, param_ty, &[], &mut param_shapes);
-        }
+        let param_shapes = super::support::parameter_shapes(&all_param_names, &sig.param_types);
         body = resolve_static_constants(&body, &filtered_vag_constants, &param_shapes, false);
 
         body = match crate::lowering::transforms::lower_tuples_and_destructuring(
@@ -653,8 +637,6 @@ impl JitCompiler {
             data
         };
 
-        // Load into the single shared IREE session (no per-compile session,
-        // same rationale as `compile_function`).
         if let Err(e) = shared_session.load_vmfb(vmfb_data) {
             let _ = std::fs::remove_file(&cached_vmfb);
             return Err(JitDiagnostic::Internal(format!("Cannot load compiled module: {e}")));
@@ -666,7 +648,6 @@ impl JitCompiler {
     }
 
     /// Run iree-compile on MLIR source for the given backend.
-    /// Returns compiled VMFB bytes, or None if compilation fails.
     pub(super) fn run_iree_compile(
         &self,
         iree_compile: &str,

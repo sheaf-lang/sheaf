@@ -1,0 +1,76 @@
+;; Static shapes of sum, mean, arange and range results, checked under
+;; --jit-strict. References are computed by the interpreter at top level.
+
+(defn max-error [a b]
+  (max (abs (- a b))))
+
+(defn permuted-sum-shape [x]
+  (shape (sum (transpose x [1 0 2]) :axis 2)))
+
+(defn gathered-mean-shape [x]
+  (shape (mean (get x (cast (zeros [2]) :i32)) :axis -1)))
+
+(defn centered [x]
+  (let [y (- x (mean x :axis -1 :keepdims))
+        [R C] (shape y)]
+    (reshape y [C R])))
+
+(defn shifted [x]
+  (let [[R C] (shape (+ x (mean x :axis -1 :keepdims)))]
+    (* (float C) (ones [R]))))
+
+(defn column-sums [x]
+  (let [s (sum x :axis 0)
+        [C] (shape s)]
+    (+ s (float (arange C)))))
+
+(defn kept-rows [x]
+  (let [[R one] (shape (sum x :axis 1 :keepdims))]
+    (zeros [one R])))
+
+;; A full reduction is a scalar and broadcasts against x.
+(defn globally-centered [x]
+  (let [[R C] (shape (- x (mean x)))]
+    (reshape (- x (mean x)) [C R])))
+
+(defn ramp [x]
+  (let [[R C] (shape (* x (float (arange 4))))]
+    (reshape (* x (float (arange 4))) [C R])))
+
+(defn shifted-range [x]
+  (let [[n] (shape (range -2 3))]
+    (+ (float (range -2 3)) (float n))))
+
+(defn normalized [x]
+  (let [[R C] (shape (rms-normalize x -1 1e-6))]
+    (reshape (rms-normalize x -1 1e-6) [C R])))
+
+(defn normalized-heads [x]
+  (split-heads (rms-normalize x -1 1e-6) 2))
+
+(let [x (reshape (sin (float (arange 8))) [2 4])
+      wide (reshape (cos (float (arange 16))) [2 8])
+      cube (ones [2 3 4])]
+  (do
+    (guard :range [0.0 0.0] (max-error (float (permuted-sum-shape cube)) (tensor [3 2])))
+    (guard :range [0.0 0.0] (max-error (float (gathered-mean-shape cube)) (tensor [2 3])))
+    (guard :range [0.0 0.0] (max-error (float (shape (centered x))) (tensor [4 2])))
+    (guard :range [0.0 1e-6]
+           (max-error (centered x) (reshape (- x (mean x :axis -1 :keepdims)) [4 2])))
+    (guard :range [0.0 0.0] (max-error (shifted x) (tensor [4.0 4.0])))
+    (guard :range [0.0 1e-6]
+           (max-error (column-sums x) (+ (sum x :axis 0) (tensor [0.0 1.0 2.0 3.0]))))
+    (guard :range [0.0 0.0] (max-error (float (shape (kept-rows x))) (tensor [1 2])))
+    (guard :range [0.0 0.0] (max-error (float (shape (globally-centered x))) (tensor [4 2])))
+    (guard :range [0.0 1e-6]
+           (max-error (globally-centered x) (reshape (- x (mean x)) [4 2])))
+    (guard :range [0.0 1e-6]
+           (max-error (ramp x) (reshape (* x (tensor [0.0 1.0 2.0 3.0])) [4 2])))
+    (guard :range [0.0 0.0] (max-error (shifted-range x) (tensor [3.0 4.0 5.0 6.0 7.0])))
+    (guard :range [0.0 0.0] (max-error (float (shape (normalized wide))) (tensor [8 2])))
+    (guard :range [0.0 1e-5]
+           (max-error (normalized wide)
+                      (reshape (/ wide (sqrt (+ (mean (* wide wide) :axis -1 :keepdims) 1e-6)))
+                               [8 2])))
+    (guard :range [0.0 0.0] (max-error (float (shape (normalized-heads wide))) (tensor [2 2 4])))
+    true))

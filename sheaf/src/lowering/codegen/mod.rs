@@ -22,6 +22,7 @@ pub(crate) use helpers::{
     try_flatten_to_constant, TupleLeaf, collect_tuple_references, collect_tuple_type_leaves,
     expand_tuple_to_symbols,
 };
+pub(crate) use reduction_builtins::reduction_arguments;
 use std::collections::{HashMap, HashSet};
 
 pub fn flatten_param_types(param_types: &[StableHLOType]) -> Vec<StableHLOType> {

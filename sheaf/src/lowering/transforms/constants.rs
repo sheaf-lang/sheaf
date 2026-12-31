@@ -44,7 +44,8 @@ fn resolve_constants_rec(
                     resolve_constants_rec(&args[0], constants, locals, shapes, skip_lambda);
                 try_infer_shape(&resolved, shapes)
             });
-            if let Some(sh) = shape {
+            // Scalars participate in broadcasting, but shape rejects scalar operands.
+            if let Some(sh) = shape.filter(|dims| !dims.is_empty()) {
                 return CompiledExpr::FunctionCall {
                     name: "cast".to_string(),
                     args: vec![
@@ -480,34 +481,59 @@ pub fn try_infer_shape(
         }
         CompiledExpr::Let { bindings, body } => {
             let mut inner = shapes.clone();
-            for (name, rhs) in bindings {
-                if let Some(sh) = try_infer_shape(rhs, &inner)
-                    && let BindingPattern::Simple(name_str) = name
-                {
-                    inner.insert(name_str.clone(), sh);
+            for (pattern, rhs) in bindings {
+                match (pattern, try_infer_shape(rhs, &inner)) {
+                    (BindingPattern::Simple(name), Some(shape)) => {
+                        inner.insert(name.clone(), shape);
+                    }
+                    // A name of unknown shape hides the shape of an outer binding.
+                    (pattern, _) => forget_bound_shapes(pattern, &mut inner),
                 }
             }
             try_infer_shape(body, &inner)
         }
         CompiledExpr::FunctionCall { name, args, .. } => match name.as_str() {
-            "+" | "-" | "*" | "/" | "**" | "sqrt" | "exp" | "log" | "abs" | "relu" | "gelu"
-            | "tanh" | "sigmoid" | "neg" | "maximum" | "minimum" | "clamp" | "==" | "!=" | "<"
-            | "<=" | ">" | ">=" | "and" | "or" | "not" | "where" => {
-                args.iter().find_map(|a| try_infer_shape(a, shapes))
+            "-" | "sqrt" | "exp" | "log" | "abs" | "neg" | "tanh" | "sin" | "cos" | "float"
+                if args.len() == 1 =>
+            {
+                operand_shape(&args[0], shapes)
             }
+            "+" | "-" | "*" | "/" if args.len() >= 2 => broadcast_operands(args, shapes),
+            "**" | "maximum" | "minimum" | "==" | "!=" | "<" | "<=" | ">" | ">="
+                if args.len() == 2 =>
+            {
+                broadcast_operands(args, shapes)
+            }
+            // emit_where takes the larger dimension, which disagrees with
+            // broadcasting when a dimension of size zero meets a singleton.
+            "where" if args.len() == 3 => broadcast_operands(args, shapes).filter(|s| !s.contains(&0)),
             "layer-norm" | "softmax" | "normalize" | "log-softmax" | "cast" => {
                 args.first().and_then(|a| try_infer_shape(a, shapes))
             }
             "transpose" | "tr" if args.len() == 1 || args.len() == 2 => {
-                let sh = try_infer_shape(&args[0], shapes)?;
-                if sh.len() >= 2 {
-                    let mut out = sh;
-                    let n = out.len();
-                    out.swap(n - 2, n - 1);
-                    Some(out)
-                } else {
-                    None
+                let mut shape = try_infer_shape(&args[0], shapes)?;
+                let rank = shape.len();
+                if let Some(axes) = args.get(1) {
+                    let axes = literal_dimensions(axes)?;
+                    if axes.len() != rank {
+                        return None;
+                    }
+                    let mut seen = vec![false; rank];
+                    let mut output = Vec::with_capacity(rank);
+                    for axis in axes {
+                        let i = usize::try_from(axis).ok()?;
+                        if i >= rank || seen[i] {
+                            return None;
+                        }
+                        seen[i] = true;
+                        output.push(shape[i]);
+                    }
+                    return Some(output);
                 }
+                if rank >= 2 {
+                    shape.swap(rank - 2, rank - 1);
+                }
+                Some(shape)
             }
             "first" if args.len() == 1 => match &args[0] {
                 CompiledExpr::Symbol(name) => shapes
@@ -547,6 +573,23 @@ pub fn try_infer_shape(
                     None
                 }
             }
+            "sum" | "mean" if !args.is_empty() => {
+                let options = crate::lowering::codegen::reduction_arguments(&args[1..]);
+                let axis = match options.axis {
+                    None => None,
+                    Some(CompiledExpr::Integer(axis)) => Some(*axis),
+                    _ => return None,
+                };
+                let input = operand_shape(&args[0], shapes)?;
+                crate::core::shape::reduce_shape(&input, axis, options.keepdims).ok()
+            }
+            "arange" | "range" => match args.as_slice() {
+                [CompiledExpr::Integer(end)] => crate::core::shape::arange_shape(None, *end).ok(),
+                [CompiledExpr::Integer(start), CompiledExpr::Integer(end)] => {
+                    crate::core::shape::arange_shape(Some(*start), *end).ok()
+                }
+                _ => None,
+            },
             "swapaxes" if args.len() == 3 => {
                 if let (Some(sh), Some(CompiledExpr::Integer(a)), Some(CompiledExpr::Integer(b))) =
                     (try_infer_shape(&args[0], shapes), args.get(1), args.get(2))
@@ -597,15 +640,9 @@ pub fn try_infer_shape(
                 if tensor_shape.is_empty() {
                     return None;
                 }
-                let trailing = &tensor_shape[1..];
-                match try_infer_shape(&args[1], shapes) {
-                    Some(idx_shape) => {
-                        let mut out = idx_shape;
-                        out.extend_from_slice(trailing);
-                        Some(out)
-                    }
-                    None => Some(trailing.to_vec()), // scalar index
-                }
+                let mut output = operand_shape(&args[1], shapes)?;
+                output.extend_from_slice(&tensor_shape[1..]);
+                Some(output)
             }
             "slice" if args.len() >= 3 => {
                 let tensor_shape = try_infer_shape(&args[0], shapes)?;
@@ -649,6 +686,62 @@ pub fn try_infer_shape(
         }
         _ => None,
     }
+}
+
+fn forget_bound_shapes(pattern: &BindingPattern, shapes: &mut HashMap<String, Vec<i64>>) {
+    match pattern {
+        BindingPattern::Simple(name) => {
+            let prefix = format!("{name}@");
+            shapes.retain(|key, _| key != name && !key.starts_with(&prefix));
+        }
+        BindingPattern::Destructure(patterns) => {
+            for pattern in patterns {
+                forget_bound_shapes(pattern, shapes);
+            }
+        }
+    }
+}
+
+/// Dimensions written as integers in a vector, quoted or not.
+fn literal_dimensions(expr: &CompiledExpr) -> Option<Vec<i64>> {
+    match expr {
+        CompiledExpr::Vector(elements) => elements
+            .iter()
+            .map(|element| match element {
+                CompiledExpr::Integer(dimension) => Some(*dimension),
+                _ => None,
+            })
+            .collect(),
+        CompiledExpr::Quoted(value) => match value.as_ref() {
+            crate::core::ast::SheafValue::Vector(elements, _) => elements
+                .iter()
+                .map(|element| match element {
+                    crate::core::ast::SheafValue::Integer(dimension, _) => Some(*dimension),
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Shape of an operand. A numeric literal is a scalar, and a shape with a
+/// negative dimension is unknown.
+fn operand_shape(expr: &CompiledExpr, shapes: &HashMap<String, Vec<i64>>) -> Option<Vec<i64>> {
+    let shape = match expr {
+        CompiledExpr::Integer(_) | CompiledExpr::Float(_) | CompiledExpr::Boolean(_) => vec![],
+        _ => try_infer_shape(expr, shapes)?,
+    };
+    shape.iter().all(|&dimension| dimension >= 0).then_some(shape)
+}
+
+fn broadcast_operands(args: &[CompiledExpr], shapes: &HashMap<String, Vec<i64>>) -> Option<Vec<i64>> {
+    let (first, rest) = args.split_first()?;
+    rest.iter().try_fold(operand_shape(first, shapes)?, |result, arg| {
+        let shape = operand_shape(arg, shapes)?;
+        crate::core::shape::broadcast_shapes(&result, &shape).ok()
+    })
 }
 
 fn sequence_element_key(name: &str, index: usize) -> String {
@@ -749,7 +842,7 @@ const SHAPE_BEARING_OPS: &[(&str, &[usize])] = &[
     ("random-randint", &[1, 2, 3]),
     ("reshape", &[1]),           // dimensions
     ("slice", &[1, 2]),          // start_indices, limit_indices
-    ("dynamic-slice", &[1, 2]),  // start_indices, limit_indices
+    ("dynamic-slice", &[1, 2]),  // start_indices, sizes
     ("one-hot", &[1]),           // num_classes
     ("random-split", &[1]),      // N
     ("repeat", &[1]),            // count
@@ -1018,6 +1111,122 @@ mod shape_classifier_tests {
             try_infer_shape(&call("first", vec![state]), &shapes),
             Some(vec![1, 45, 768]),
         );
+    }
+
+    #[test]
+    fn broadcast_shapes_follow_codegen() {
+        let shapes = HashMap::from([
+            ("column".to_string(), vec![2, 1]),
+            ("row".to_string(), vec![1, 3]),
+            ("matrix".to_string(), vec![2, 3]),
+            ("vector".to_string(), vec![3]),
+            ("cube".to_string(), vec![4, 1, 3]),
+            ("empty".to_string(), vec![0, 3]),
+            ("flat".to_string(), vec![-1, 3]),
+        ]);
+        let infer = |name: &str, operands: &[CompiledExpr]| {
+            try_infer_shape(&call(name, operands.to_vec()), &shapes)
+        };
+        let float = CompiledExpr::Float(2.0);
+
+        assert_eq!(infer("*", &[sym("row"), sym("matrix")]), Some(vec![2, 3]));
+        assert_eq!(infer("*", &[sym("matrix"), sym("row")]), Some(vec![2, 3]));
+        assert_eq!(infer("+", &[sym("column"), sym("row")]), Some(vec![2, 3]));
+        assert_eq!(infer("-", &[sym("cube"), sym("column")]), Some(vec![4, 2, 3]));
+        assert_eq!(infer("/", &[sym("vector"), sym("column"), sym("cube")]), Some(vec![4, 2, 3]));
+        assert_eq!(infer("+", &[sym("matrix"), sym("column"), sym("vector"), sym("cube")]), Some(vec![4, 2, 3]));
+        assert_eq!(infer("-", &[float.clone(), sym("column")]), Some(vec![2, 1]));
+        assert_eq!(infer("*", &[float.clone(), CompiledExpr::Integer(3)]), Some(vec![]));
+        assert_eq!(infer("+", &[sym("empty"), sym("row")]), Some(vec![0, 3]));
+        assert_eq!(infer("maximum", &[sym("column"), sym("vector")]), Some(vec![2, 3]));
+        assert_eq!(infer("<", &[sym("vector"), sym("column")]), Some(vec![2, 3]));
+        assert_eq!(infer("sin", &[sym("column")]), Some(vec![2, 1]));
+        assert_eq!(infer("-", &[sym("row")]), Some(vec![1, 3]));
+        assert_eq!(infer("sqrt", std::slice::from_ref(&float)), Some(vec![]));
+        assert_eq!(
+            infer("where", &[call(">", vec![sym("column"), float.clone()]), sym("row"), float.clone()]),
+            Some(vec![2, 3]),
+        );
+
+        // Unknown operands are not scalars.
+        assert_eq!(infer("*", &[sym("matrix"), sym("unknown")]), None);
+        assert_eq!(infer("*", &[sym("unknown"), sym("matrix")]), None);
+        assert_eq!(infer("where", &[sym("unknown"), sym("row"), sym("row")]), None);
+        assert_eq!(infer("+", &[sym("flat"), sym("row")]), None);
+        assert_eq!(infer("exp", &[sym("flat")]), None);
+
+        // Incompatible shapes and unsupported arities.
+        assert_eq!(infer("+", &[sym("matrix"), CompiledExpr::Vector(vec![float.clone(), float.clone()])]), None);
+        assert_eq!(infer("*", &[sym("matrix")]), None);
+        assert_eq!(infer("maximum", &[sym("row"), sym("row"), sym("row")]), None);
+        assert_eq!(infer("sin", &[sym("row"), sym("row")]), None);
+
+        // The codegen of where does not broadcast zero sized dimensions.
+        assert_eq!(infer("where", &[sym("empty"), sym("row"), float.clone()]), None);
+
+        // Library functions and logical forms are not inferred by name.
+        for name in ["relu", "gelu", "sigmoid", "not"] {
+            assert_eq!(infer(name, &[sym("matrix")]), None, "{name}");
+        }
+        assert_eq!(infer("clamp", &[sym("matrix"), float.clone(), float.clone()]), None);
+        assert_eq!(infer("and", &[sym("matrix"), sym("row")]), None);
+        assert_eq!(infer("or", &[sym("matrix"), sym("row")]), None);
+    }
+
+    #[test]
+    fn reduction_and_range_shapes_follow_codegen() {
+        let shapes = HashMap::from([
+            ("x".to_string(), vec![2, 3, 4]),
+            ("empty".to_string(), vec![0, 3]),
+        ]);
+        let keyword = |name: &str| CompiledExpr::Keyword(name.into());
+        let int = CompiledExpr::Integer;
+        let infer = |name: &str, args: Vec<CompiledExpr>| {
+            try_infer_shape(&call(name, args), &shapes)
+        };
+
+        for name in ["sum", "mean"] {
+            assert_eq!(infer(name, vec![sym("x")]), Some(vec![]));
+            assert_eq!(infer(name, vec![sym("x"), keyword("keepdims")]), Some(vec![]));
+            assert_eq!(infer(name, vec![sym("x"), keyword("axis"), int(1)]), Some(vec![2, 4]));
+            assert_eq!(
+                infer(name, vec![sym("x"), keyword("axis"), int(-1), keyword("keepdims")]),
+                Some(vec![2, 3, 1]),
+            );
+            assert_eq!(
+                infer(name, vec![sym("x"), keyword("keepdims"), keyword("axis"), int(0)]),
+                Some(vec![1, 3, 4]),
+            );
+            let dropped = vec![keyword("axis"), int(0), keyword("keepdims"), CompiledExpr::Boolean(false)];
+            assert_eq!(infer(name, [vec![sym("x")], dropped].concat()), Some(vec![3, 4]));
+            assert_eq!(infer(name, vec![sym("empty"), keyword("axis"), int(0)]), Some(vec![3]));
+            assert_eq!(infer(name, vec![CompiledExpr::Float(2.0)]), Some(vec![]));
+            // Unknown operand or axis.
+            assert_eq!(infer(name, vec![sym("unknown")]), None);
+            assert_eq!(infer(name, vec![sym("x"), keyword("axis"), sym("n")]), None);
+            let axes = CompiledExpr::Vector(vec![int(0), int(1)]);
+            assert_eq!(infer(name, vec![sym("x"), keyword("axis"), axes]), None);
+            // Invalid axes.
+            assert_eq!(infer(name, vec![sym("x"), keyword("axis"), int(3)]), None);
+            assert_eq!(infer(name, vec![sym("x"), keyword("axis"), int(-4), keyword("keepdims")]), None);
+        }
+        let squares = call("*", vec![sym("x"), sym("x")]);
+        let reduced = call("mean", vec![squares, keyword("axis"), int(-1), keyword("keepdims")]);
+        assert_eq!(infer("+", vec![sym("x"), reduced]), Some(vec![2, 3, 4]));
+
+        for name in ["arange", "range"] {
+            assert_eq!(infer(name, vec![int(4)]), Some(vec![4]));
+            assert_eq!(infer(name, vec![int(0)]), Some(vec![0]));
+            assert_eq!(infer(name, vec![int(-3), int(2)]), Some(vec![5]));
+            assert_eq!(infer(name, vec![int(-2)]), None);
+            assert_eq!(infer(name, vec![int(3), int(3)]), None);
+            assert_eq!(infer(name, vec![int(i64::MIN), int(i64::MAX)]), None);
+            assert_eq!(infer(name, vec![sym("n")]), None);
+            assert_eq!(infer(name, vec![CompiledExpr::Float(4.0)]), None);
+            assert_eq!(infer(name, vec![int(0), int(6), int(2)]), None);
+        }
+        let ramp = call("float", vec![call("arange", vec![int(4)])]);
+        assert_eq!(infer("*", vec![sym("x"), ramp]), Some(vec![2, 3, 4]));
     }
 
     #[test]

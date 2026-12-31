@@ -5,6 +5,18 @@
 
 use super::*;
 
+/// A scalar has a known broadcast shape ([]). Only missing entries are unknown.
+pub(super) fn parameter_shapes(names: &[String], types: &[StableHLOType]) -> HashMap<String, Vec<i64>> {
+    let mut shapes = HashMap::new();
+    for (name, ty) in names.iter().zip(types) {
+        if !matches!(ty, StableHLOType::Tuple(..)) {
+            shapes.insert(name.clone(), ty.shape().to_vec());
+        }
+        inject_tuple_shapes(name, ty, &[], &mut shapes);
+    }
+    shapes
+}
+
 #[cfg(iree_runtime)]
 pub(super) fn inject_tuple_shapes(
     param_name: &str,
@@ -13,21 +25,18 @@ pub(super) fn inject_tuple_shapes(
     shapes: &mut HashMap<String, Vec<i64>>,
 ) {
     match ty {
-        StableHLOType::Tuple(elems, keys) => {
+        StableHLOType::Tuple(elems, _) => {
+            // Dictionary keys are not local bindings. Only the projection path
+            // identifies a field without shadowing another parameter.
             for (i, elem_ty) in elems.iter().enumerate() {
                 let mut child_indices = indices.to_vec();
                 child_indices.push(i);
-                if let Some(key_names) = keys
-                    && let Some(key) = key_names.get(i) {
-                        shapes.insert(key.clone(), elem_ty.shape().to_vec());
-                        inject_tuple_shapes(key, elem_ty, &child_indices, shapes);
-                    }
                 inject_tuple_shapes(param_name, elem_ty, &child_indices, shapes);
             }
         }
         _ => {
             let shape = ty.shape();
-            if !shape.is_empty() && !indices.is_empty() {
+            if !indices.is_empty() {
                 let key = format!("{}@{:?}", param_name, indices);
                 shapes.insert(key, shape.to_vec());
             }
