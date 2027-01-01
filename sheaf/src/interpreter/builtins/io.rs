@@ -1,6 +1,8 @@
 use super::*;
 use super::safetensors::{LoadOptions, Selection};
 use crate::interpreter::array_file::{self, ArrayFile, StorageType};
+use crate::io::HubFile;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub(super) fn register(env: &mut Env) {
@@ -283,13 +285,25 @@ fn builtin_io(args: &[Value], _kw: &BTreeMap<String, Value>) -> R {
                 }
             }
             let selection = selection.as_ref();
+            // Checked here, before any download
+            match (format, storage) {
+                (Some(Format::Npy), Some(_)) => return Err(runtime_error(format!(
+                    "io load '{}': the dtype of a .npy file comes from its header", path
+                ))),
+                (Some(Format::Raw), None) => return Err(runtime_error(format!(
+                    "io load '{}': raw binary files need a dtype, as in (io \"load\" \"{}\" :f32)", path, path
+                ))),
+                _ => {}
+            }
+            let hub_file = HubFile::parse(path)?;
+            if hub_file.is_some() && array_file::is_glob(path) {
+                return Err(runtime_error(format!("io load '{}': hf:// paths can't have wildcards", path)));
+            }
+            let fetched = hub_file.as_ref().map(HubFile::fetch).transpose()?;
+            let local = fetched.as_ref().map(|(local, _)| local.to_string_lossy().into_owned());
+            let path: &str = local.as_deref().unwrap_or(path);
             match format {
                 Some(Format::Npy) => {
-                    if storage.is_some() {
-                        return Err(runtime_error(format!(
-                            "io load '{}': the dtype of a .npy file comes from its header", path
-                        )));
-                    }
                     let array = if array_file::is_glob(path) {
                         ArrayFile::open_sharded(path, None)?
                     } else {
@@ -298,9 +312,7 @@ fn builtin_io(args: &[Value], _kw: &BTreeMap<String, Value>) -> R {
                     return Ok(Value::ArrayFile(Arc::new(array)));
                 }
                 Some(Format::Raw) => {
-                    let storage = storage.ok_or_else(|| runtime_error(format!(
-                        "io load '{}': raw binary files need a dtype, as in (io \"load\" \"{}\" :f32)", path, path
-                    )))?;
+                    let storage = storage.expect("checked before the download");
                     let array = if array_file::is_glob(path) {
                         ArrayFile::open_sharded(path, Some(storage))?
                     } else {
@@ -313,7 +325,14 @@ fn builtin_io(args: &[Value], _kw: &BTreeMap<String, Value>) -> R {
                 }
                 Some(Format::Safetensors) => return super::safetensors::load_safetensors(path, options, selection),
                 Some(Format::SafetensorsIndex) => {
-                    return super::safetensors::load_safetensors_index(path, options, selection);
+                    // Shards are downloaded only when the selection reads them.
+                    let shard = |name: &str| -> Result<PathBuf, SheafError> {
+                        match (&hub_file, &fetched) {
+                            (Some(file), Some((_, commit))) => Ok(file.sibling(name, commit)?.fetch()?.0),
+                            _ => Ok(Path::new(path).parent().unwrap_or(Path::new("")).join(name)),
+                        }
+                    };
+                    return super::safetensors::load_safetensors_index(path, options, selection, &shard);
                 }
                 Some(Format::Text) => {
                     return std::fs::read_to_string(path)

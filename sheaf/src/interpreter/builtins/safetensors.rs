@@ -212,12 +212,14 @@ fn assemble(tensors: FlatTensors, context: &str, selection: Option<&Selection>) 
 }
 
 /// Loads the tensors listed in a HuggingFace shard index, such as
-/// `model.safetensors.index.json`, from the files next to it. With a
-/// selection, only the shards holding selected tensors are opened.
+/// `model.safetensors.index.json`. `shard_path` gives the local path of a
+/// shard named in the index. With a selection, it is only called for the
+/// shards holding selected tensors.
 pub fn load_safetensors_index(
     path: &str,
     options: LoadOptions,
     selection: Option<&Selection>,
+    shard_path: &dyn Fn(&str) -> Result<std::path::PathBuf, SheafError>,
 ) -> Result<Value, SheafError> {
     let error = |message: String| runtime_error(format!("io load '{path}': {message}"));
     let text = std::fs::read_to_string(path).map_err(|e| error(e.to_string()))?;
@@ -236,11 +238,10 @@ pub fn load_safetensors_index(
             .ok_or_else(|| error(format!("the file of '{key}' is not a string")))?;
         files.entry(file).or_default().insert(key.clone());
     }
-    let directory = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new(""));
     let mut tensors = FlatTensors::new();
     let loader = Loader::new(options);
     for (file, keys) in &files {
-        let shard = directory.join(file).to_string_lossy().into_owned();
+        let shard = shard_path(file)?.to_string_lossy().into_owned();
         let header = Header::read(&shard)?;
         if let Some(missing) = keys.iter().find(|key| !header.contains(key)) {
             return Err(error(format!("'{shard}' has no tensor '{missing}'")));
@@ -993,6 +994,37 @@ mod tests {
         assert!(error.contains("tensor 'b'") && error.contains("exceed the data length"), "{error}");
         let loaded = select_bytes(&bytes, serde_json::json!({"x": "a"}), LoadOptions::default()).unwrap();
         assert_eq!(tdata(get(&loaded, "x")).as_slice().unwrap(), [1.0, 2.0]);
+    }
+
+    /// With a selection, only the shards holding selected tensors are asked
+    /// for. For hf:// paths, this decides what gets downloaded.
+    #[test]
+    fn select_asks_only_for_the_shards_it_reads() {
+        let dir = std::env::temp_dir().join(format!("sheaf_select_index_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, value) in [("a", 1.0), ("b", 2.0)] {
+            let root = Value::Dict([(name.to_string(), tensor(&[value], &[1]))].into_iter().collect());
+            std::fs::write(dir.join(format!("{name}.safetensors")), save_safetensors(&root).unwrap()).unwrap();
+        }
+        let index = dir.join("model.safetensors.index.json");
+        std::fs::write(&index, r#"{"weight_map": {"a": "a.safetensors", "b": "b.safetensors"}}"#).unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let shard_path = |name: &str| -> Result<std::path::PathBuf, SheafError> {
+            asked.borrow_mut().push(name.to_string());
+            Ok(dir.join(name))
+        };
+        let load = |tree| load_safetensors_index(
+            &index.to_string_lossy(), LoadOptions::default(), Some(&selection(tree)), &shard_path,
+        );
+
+        let loaded = load(serde_json::json!({"x": "b"})).unwrap();
+        assert_eq!(tdata(get(&loaded, "x")).as_slice().unwrap(), [2.0]);
+        assert_eq!(*asked.borrow(), ["b.safetensors"]);
+        // A missing name fails before any shard is asked for.
+        asked.borrow_mut().clear();
+        assert!(load(serde_json::json!({"x": "c"})).is_err());
+        assert!(asked.borrow().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

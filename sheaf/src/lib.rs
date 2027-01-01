@@ -14,6 +14,7 @@ pub mod autodiff;
 pub mod core;
 pub mod forms;
 pub mod interpreter;
+pub(crate) mod io;
 pub mod lowering;
 pub mod runtime;
 

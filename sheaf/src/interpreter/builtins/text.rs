@@ -5,7 +5,6 @@
 
 use super::*;
 use crate::runtime::tokenizer::{EncodeOptions, Tokenizer};
-use std::path::Path;
 
 /// Token ids are returned as an i32 tensor whose storage is f32, which holds
 /// every integer up to 2^24 exactly.
@@ -36,7 +35,8 @@ fn builtin_load_tokenizer(args: &[Value], kw: &BTreeMap<String, Value>) -> R {
     let Value::String(path) = path else {
         return Err(runtime_error(format!("load-tokenizer: expected a path string, got {}", path.type_name())));
     };
-    let tokenizer = Tokenizer::from_file(Path::new(path))?;
+    let path = crate::io::local_path(path)?;
+    let tokenizer = Tokenizer::from_file(&path)?;
     Ok(Value::Tokenizer(std::rc::Rc::new(tokenizer)))
 }
 
