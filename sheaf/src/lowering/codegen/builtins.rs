@@ -14,12 +14,17 @@ impl<'a> CodeGenerator<'a> {
         name: &str,
         args: &[CompiledExpr],
     ) -> SheafResult<(Register, StableHLOType)> {
-        let registry = self.function_registry;
-        let signature = registry
-            .and_then(|registry| registry.get(name))
-            .and_then(|func_def| func_def.signature.clone());
-
-        if let Some(_signature) = signature {
+        let function = self.function_registry.and_then(|registry| registry.get(name));
+        if let Some(func_def) = function
+            && func_def.params.len() != args.len() {
+            return Err(SheafError::Compile {
+                message: crate::core::error::arity_message(
+                    name, func_def.params.len(), args.len(), Some(&func_def.params),
+                ),
+                location: crate::core::error::SourceLocation::unknown(),
+            });
+        }
+        if let Some(sig) = function.and_then(|f| f.signature.as_ref()) {
             let mut arg_registers = Vec::new();
             let mut arg_types = Vec::new();
 
@@ -29,8 +34,7 @@ impl<'a> CodeGenerator<'a> {
                 arg_types.push(ty);
             }
 
-            let func_def = registry.and_then(|registry| registry.get(name));
-            if let Some(func_def) = func_def
+            if let Some(func_def) = function
                 && let Some(body) = &func_def.body_compiled {
                     let saved_bindings = self.bindings.clone();
                     let saved_layouts = self.tuple_key_layouts.clone();
@@ -65,10 +69,6 @@ impl<'a> CodeGenerator<'a> {
                     return result;
                 }
 
-            let sig = registry
-                .and_then(|registry| registry.get(name))
-                .and_then(|f| f.signature.clone())
-                .unwrap();
             let result_reg =
                 self.emitter
                     .emit_func_call(name, &arg_registers, &arg_types, &sig.return_type);

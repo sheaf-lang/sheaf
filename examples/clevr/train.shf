@@ -26,7 +26,7 @@
                (* (- 1.0 target) (log (+ (- 1.0 prob) eps)))))))
 
 (defn ce [logits target-idx n-classes]
-  (let [log-p (log-softmax logits :axis -1)
+  (let [log-p (log-softmax logits)
         target-oh (one-hot target-idx n-classes)]
     (* -1.0 (sum (* log-p target-oh)))))
 

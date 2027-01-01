@@ -28,7 +28,7 @@
         G (get (shape k) 1)
         grouped (reshape q [T G (// H G) D])
         scores (* (einsum "tgnd,sgd->gnts" grouped k) scale)
-        weights (softmax (where mask scores -1e9) :axis -1)]
+        weights (softmax (where mask scores -1e9))]
     (reshape (einsum "gnts,sgd->tgnd" weights v) [T H D])))
 
 (defn attention-explicit [q k v mask scale]
@@ -38,7 +38,7 @@
         G (get (shape k) 1)
         grouped (reshape q [T G (// H G) D])
         scores (* (einsum "tgnd,sgd->gnts" grouped k) scale)
-        weights (softmax (where mask scores -1e9) :axis -1)]
+        weights (softmax (where mask scores -1e9))]
     (reshape (einsum "gnts,sgd->tgnd" weights v) [T H D])))
 
 (let [x (reshape (float (arange 24)) [2 3 4])

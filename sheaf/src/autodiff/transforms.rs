@@ -56,6 +56,7 @@ impl Inliner<'_> {
             CompiledExpr::FunctionCall { name, args, loc } => {
                 let args: Vec<_> = args.iter().map(|arg| self.inline(arg, locals, depth)).collect();
                 if let Some(function) = self.registry.get(name)
+                    && function.params.len() == args.len()
                     && let Some(body) = &function.body_compiled {
                     let lambda = CompiledExpr::lambda_with_shared_body(function.params.clone(), body.clone());
                     let CompiledExpr::Lambda { params, body, .. } = self.fresh.rename(&lambda) else { unreachable!() };

@@ -538,11 +538,10 @@ fn eval_call(name: &str, args: &[CompiledExpr], env: &mut Env) -> Result<Value, 
         // Arity check before any JIT or interpreter dispatch
         if pos_args.len() != func_def.params.len() {
             let got = pos_args.iter().map(|a| a.short_desc()).collect::<Vec<_>>().join(", ");
-            let params = func_def.params.join(", ");
-            return Err(runtime_error(format!(
-                "{} expects {} arguments ({}), got {}.\n  Called with: ({})",
-                name, func_def.params.len(), params, pos_args.len(), got
-            )));
+            let message = crate::core::error::arity_message(
+                name, func_def.params.len(), pos_args.len(), Some(&func_def.params),
+            );
+            return Err(runtime_error(format!("{message}.\n  Called with: ({got})")));
         }
 
         // Check evaluation deadline (used by auto-trace to avoid running forever)
@@ -708,9 +707,9 @@ fn eval_or(args: &[CompiledExpr], env: &mut Env) -> Result<Value, SheafError> {
 
 pub(crate) fn uses_kwargs(name: &str) -> bool {
     matches!(name,
-        "softmax" | "log-softmax" | "sum" | "mean" | "product"
+        "sum" | "mean" | "product"
         | "min" | "max" | "argmax" | "argmin" | "concat"
-        | "leaky-relu" | "celu" | "var" | "normalize"
+        | "var" | "normalize"
         | "range" | "tensor-split" | "slice" | "sort"
         | "print" | "choice" | "flip" | "tokenize" | "detokenize"
     )
@@ -776,8 +775,9 @@ pub(crate) fn call_function(func: &Value, args: &[Value], env: &mut Env) -> Resu
             }
             let Value::Function { name, params, body, closure, .. } = func else { unreachable!() };
             if params.len() != args.len() {
-                return Err(runtime_error(format!("{} expects {} arguments, got {}",
-                    name.as_deref().unwrap_or("fn"), params.len(), args.len())));
+                return Err(runtime_error(crate::core::error::arity_message(
+                    name.as_deref().unwrap_or("fn"), params.len(), args.len(), None,
+                )));
             }
             if let Some(ref mut p) = env.profiler { p.enter("<lambda>"); }
             env.push_function_scope();

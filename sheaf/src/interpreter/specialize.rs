@@ -259,29 +259,15 @@ impl Snapshot<'_> {
                     let args = args.iter().map(|arg| self.rewrite(arg, locals)).collect::<Result<Vec<_>, _>>()?;
                     return Ok(CompiledExpr::FunctionCall { name: name.clone(), args, loc: loc.clone() });
                 }
+                let args = args.iter().map(|arg| self.rewrite(arg, locals)).collect::<Result<Vec<_>, _>>()?;
+                // Keep the named call so that the arity error reports the
+                // function and its call site.
+                if let CompiledExpr::Lambda { params, .. } = &callee
+                    && params.len() != args.len() {
+                    return Ok(CompiledExpr::FunctionCall { name: name.clone(), args, loc: loc.clone() });
+                }
                 self.changed = true;
-                let mut positional = Vec::new();
-                let mut evaluated_options = Vec::new();
-                let mut index = 0;
-                while index < args.len() {
-                    if super::uses_kwargs(name) && matches!(&args[index], CompiledExpr::Keyword(_)) {
-                        index += 1;
-                        if index < args.len() && !matches!(&args[index], CompiledExpr::Keyword(_)) {
-                            evaluated_options.push(self.rewrite(&args[index], locals)?);
-                            index += 1;
-                        }
-                    } else {
-                        positional.push(self.rewrite(&args[index], locals)?);
-                        index += 1;
-                    }
-                }
-                let call = CompiledExpr::LambdaCall { callee: Box::new(callee), args: positional };
-                if evaluated_options.is_empty() {
-                    Ok(call)
-                } else {
-                    evaluated_options.push(call);
-                    Ok(CompiledExpr::Do(evaluated_options))
-                }
+                Ok(CompiledExpr::LambdaCall { callee: Box::new(callee), args })
             }
             CompiledExpr::Let { bindings, body } => {
                 let mut scoped = locals.clone();

@@ -50,7 +50,7 @@
 
 ;; Format logits as softmax probabilities (percentages).
 (defn format-logits [logits attr-names]
-  (let [probs (softmax logits :axis -1)]
+  (let [probs (softmax logits)]
     (concat
       (reduce (fn [acc j]
                 (concat acc

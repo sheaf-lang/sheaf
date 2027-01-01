@@ -64,8 +64,7 @@
 
               ;; Scaled dot-product scores, then causal mask + softmax
               scores (/ (@ q (swapaxes k -1 -2)) (sqrt Hd))
-              att    (softmax (where (causal-mask T) scores neg-inf)
-                              :axis -1)]
+              att    (softmax (where (causal-mask T) scores neg-inf))]
           ;; Reassemble heads: [B, H, T, Hd] -> [B, T, D]
           (reshape (swapaxes (@ att v) 1 2) [-1 T D])))
       (with-params [attn-p :c_proj]
@@ -119,7 +118,7 @@
         V          (get config :vocab_size)
         last-logit (/ (last (reshape logits [-1 V])) temp)
         [top-vals top-idx] (top_k last-logit (minimum top-k V))
-        probs      (softmax top-vals :axis -1)
+        probs      (softmax top-vals)
         [new-key subkey] (random-split key)
         next-id    (get top-idx (choice subkey (len probs) :p probs))]
     {:next_id next-id :key new-key}))

@@ -117,6 +117,13 @@ impl<'a> CodeGenerator<'a> {
             CompiledExpr::Lambda { params, body, .. } => (params, std::rc::Rc::unwrap_or_clone(body)),
             _ => unreachable!(),
         };
+        // Parameter names are omitted because inlining renames them.
+        if params.len() != args.len() {
+            return Err(SheafError::Compile {
+                message: crate::core::error::arity_message("fn", params.len(), args.len(), None),
+                location: crate::core::error::SourceLocation::unknown(),
+            });
+        }
 
         let mut arg_regs = Vec::new();
         let mut arg_tys = Vec::new();

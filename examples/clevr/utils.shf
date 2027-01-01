@@ -18,7 +18,7 @@
 ;; Select single object via softmax over presence scores.
 (defn soft-unique [scene temperature]
   (let [objectness (sum (abs scene) :axis -1)
-        attention (softmax (/ objectness temperature) :axis -1)]
+        attention (softmax (/ objectness temperature))]
     (einsum "...n,...nd->...d" attention scene)))
 
 ;; Select leftmost object (smallest x) via softmax.
@@ -29,7 +29,7 @@
         ;; log(objectness) biases strongly against masked-out objects.
         scores (+ (/ (* x-coords -1.0) temperature)
                   (log (+ objectness 1e-7)))
-        attention (softmax scores :axis -1)]
+        attention (softmax scores)]
     (einsum "...n,...nd->...d" attention scene)))
 
 ;; Select rightmost object (largest x) via softmax.
@@ -38,7 +38,7 @@
         objectness (sum (abs scene) :axis -1)
         scores (+ (/ x-coords temperature)
                   (log (+ objectness 1e-7)))
-        attention (softmax scores :axis -1)]
+        attention (softmax scores)]
     (einsum "...n,...nd->...d" attention scene)))
 
 

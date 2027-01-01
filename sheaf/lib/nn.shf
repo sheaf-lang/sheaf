@@ -43,7 +43,7 @@
 
 (defn cross-entropy-loss [logits targets]
   (let [V (int (last (shape logits)))
-        log-p (log-softmax (reshape logits (cons -1 (cons V '[]))) :axis -1)
+        log-p (log-softmax (reshape logits (cons -1 (cons V '[]))))
         flat-targets (reshape targets (cons -1 '[]))
         target-mask (__cast-like (one-hot flat-targets V) log-p)
         target-log-probs (sum (* log-p target-mask) :axis -1)]

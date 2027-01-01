@@ -518,6 +518,64 @@ fn inlining_returned_lambdas_preserves_outer_arguments_in_vmfb() {
     compare_values(&result, &expected, "returned lambda/VMFB").unwrap();
 }
 
+/// Checks that a call is rejected by the interpreter and by the compiler
+/// when it appears inside another function.
+fn assert_rejected_in_both_paths(source: &str, call: &str, diagnostic: &str) {
+    let mut interpreter = interpreter_only();
+    interpreter.eval(source).expect("valid test definition");
+    let error = interpreter.eval(call).expect_err("interpreter accepted an invalid call");
+    assert!(error.to_string().contains(diagnostic), "{call} / interpreter: {error}");
+    let args = [interpreter.eval("[[1.0 -2.0 3.0] [4.0 0.5 -6.0]]").unwrap()];
+    let failure = match compile_call(&interpreter, "arity_outer", &args) {
+        Ok(_) => panic!("{call} / compiler accepted an invalid call"),
+        Err(failure) => failure,
+    };
+    assert_eq!(failure.kind, FailureKind::Compilation, "{call} / compiler: {failure:?}");
+    assert!(failure.detail.contains(diagnostic), "{call} / compiler: {}", failure.detail);
+}
+
+#[test]
+fn stdlib_functions_reject_keyword_arguments_they_do_not_declare() {
+    initialize_device();
+    for (body, diagnostic) in [
+        ("(softmax x :axis 0)", "softmax expects 1 argument (x), got 3"),
+        ("(softmax x :axis -1)", "softmax expects 1 argument (x), got 3"),
+        ("(log-softmax x :axis 0)", "log-softmax expects 1 argument (x), got 3"),
+        ("(log-softmax x :axis)", "log-softmax expects 1 argument (x), got 2"),
+        ("(celu x :alpha 2.0)", "celu expects 1 argument (x), got 3"),
+        ("(leaky-relu x :slope 0.1)", "leaky-relu expects 2 arguments (x, slope), got 3"),
+    ] {
+        let source = format!("(defn arity_outer [x] {body})");
+        assert_rejected_in_both_paths(&source, "(arity_outer [[1.0 2.0] [3.0 4.0]])", diagnostic);
+    }
+}
+
+#[test]
+fn nested_calls_with_wrong_arity_are_rejected_in_both_paths() {
+    initialize_device();
+    for (source, diagnostic) in [
+        ("(defn arity_inner [x] (* x 2.0)) (defn arity_outer [x] (arity_inner x 1.0 2.0))",
+         "arity_inner expects 1 argument (x), got 3"),
+        ("(defn arity_inner [x y] (* x y)) (defn arity_outer [x] (arity_inner x))",
+         "arity_inner expects 2 arguments (x, y), got 1"),
+        ("(defn arity_outer [x] ((fn [a] (* a 2.0)) x x))",
+         "fn expects 1 argument, got 2"),
+    ] {
+        assert_rejected_in_both_paths(source, "(arity_outer [[1.0 2.0] [3.0 4.0]])", diagnostic);
+    }
+}
+
+#[test]
+fn keywords_remain_positional_values_in_nested_calls() {
+    // The compiler cannot emit keyword values yet, so only the interpreter
+    // path is checked here.
+    let mut interpreter = interpreter_only();
+    interpreter.eval("(defn keyword_inner [p field] (get p field))
+        (defn keyword_outer [x] (- (keyword_inner {:a x :b (* x 3.0)} :b) x))").unwrap();
+    let expected = interpreter.eval("[2.0 -4.0]").unwrap();
+    compare_values(&interpreter.eval("(keyword_outer [1.0 -2.0])").unwrap(), &expected, "interpreter").unwrap();
+}
+
 fn initialize_device() {
     let device = std::env::var("SHEAF_SIGNATURE_DEVICE").unwrap_or_else(|_| "cpu".to_string());
     config::init(0, Some(device), false);
@@ -585,12 +643,12 @@ fn invalid_call_signatures() {
         InvalidCall {
             name: "named-function-extra",
             source: "(defn signature_arity [x] x) (signature_arity 1 2)",
-            diagnostic: "expects 1 arguments", expectation: Expectation::Pass,
+            diagnostic: "expects 1 argument (x), got 2", expectation: Expectation::Pass,
         },
         InvalidCall {
             name: "named-function-missing",
             source: "(defn signature_arity [x] x) (signature_arity)",
-            diagnostic: "expects 1 arguments", expectation: Expectation::Pass,
+            diagnostic: "expects 1 argument (x), got 0", expectation: Expectation::Pass,
         },
         InvalidCall {
             name: "cast-type", source: "(cast [1 2] \"f32\")",
@@ -1693,18 +1751,18 @@ fn tensor_operation_signatures() {
             compiled: result_gap("result[0]: 0.1, expected 0.05"),
         },
         TensorCase {
-            name: "softmax_axis", params: "x", args: &["[[1.0 2.0] [3.0 4.0]]"],
-            body: "(softmax x :axis 0)",
-            expected: "[[0.11920292 0.11920292] [0.88079708 0.88079708]]",
-            interpreted: result_gap("result[0]: 0.268941"), compilation: Expectation::Pass,
-            compiled: result_gap("result[0]: 0.268941"),
+            name: "softmax_last_axis", params: "x", args: &["[[1.0 2.0 4.0] [3.0 -1.0 0.5]]"],
+            body: "(softmax x)",
+            expected: "[[0.04201007 0.1141952 0.84379473] [0.90875992 0.01664452 0.07459556]]",
+            interpreted: Expectation::Pass, compilation: Expectation::Pass,
+            compiled: Expectation::Pass,
         },
         TensorCase {
-            name: "log_softmax_axis", params: "x", args: &["[[1.0 2.0] [3.0 4.0]]"],
-            body: "(log-softmax x :axis 0)",
-            expected: "[[-2.126928 -2.126928] [-0.126928 -0.126928]]",
-            interpreted: result_gap("result[0]: -1.313261"), compilation: Expectation::Pass,
-            compiled: result_gap("result[0]: -1.313261"),
+            name: "log_softmax_large_logits", params: "x", args: &["[[1000.0 1001.0] [1003.0 999.0]]"],
+            body: "(log-softmax x)",
+            expected: "[[-1.31326169 -0.31326169] [-0.01814993 -4.01814993]]",
+            interpreted: Expectation::Pass, compilation: Expectation::Pass,
+            compiled: Expectation::Pass,
         },
         TensorCase {
             name: "argmax_global", params: "x", args: &["[[1.0 9.0] [8.0 2.0]]"],

@@ -7,6 +7,15 @@ use std::borrow::Cow;
 use std::fmt;
 use std::rc::Rc;
 
+pub(crate) fn arity_message(name: &str, expected: usize, got: usize, params: Option<&[String]>) -> String {
+    let noun = if expected == 1 { "argument" } else { "arguments" };
+    let names = match params {
+        Some(names) if !names.is_empty() => format!(" ({})", names.join(", ")),
+        _ => String::new(),
+    };
+    format!("{name} expects {expected} {noun}{names}, got {got}")
+}
+
 /// Source location for error reporting
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SourceLocation {

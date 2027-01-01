@@ -69,12 +69,7 @@ pub fn check_arity(
 ) -> SheafResult<()> {
     if args.len() != expected {
         return Err(SheafError::Compile {
-            message: format!(
-                "{} expects {} arguments, got {}",
-                form_name,
-                expected,
-                args.len()
-            ),
+            message: crate::core::error::arity_message(form_name, expected, args.len(), None),
             location: loc.clone(),
         });
     }

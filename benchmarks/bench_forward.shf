@@ -20,8 +20,7 @@
         k (swapaxes (reshape (@ x (tr Wk)) [-1 T H Hd]) 1 2)
         v (swapaxes (reshape (@ x (tr Wv)) [-1 T H Hd]) 1 2)
         att (/ (@ q (swapaxes k -1 -2)) (sqrt Hd))
-        att (softmax (where (== (tril (ones [T T])) 1.0) att -1e10)
-                     :axis -1)
+        att (softmax (where (== (tril (ones [T T])) 1.0) att -1e10))
         Wo (get-in attn-p [:c_proj :weight])]
     (@ (reshape (swapaxes (@ att v) 1 2) [-1 T D])
        (transpose Wo))))

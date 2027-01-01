@@ -242,7 +242,7 @@
   test: (softmax [1.0 1.0])
   expected: "[0.5 0.5]"
 - name: softmax
-  test: (softmax [1.0 2.0 3.0] :axis -1)
+  test: (softmax [1.0 2.0 3.0])
   expected: "[0.09003057 0.24472848 0.66524094]"
 - name: log-softmax
   test: (log-softmax [1.0 2.0])

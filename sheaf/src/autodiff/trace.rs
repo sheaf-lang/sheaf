@@ -425,11 +425,6 @@ impl Recorder<'_> {
                 if let Value::BuiltinFn { name, .. } = self.value(&callee)? {
                     self.builtin(&name, args, loc.clone())
                 } else {
-                    let args = if crate::interpreter::uses_kwargs(name) {
-                        positional_args(args)
-                    } else {
-                        args
-                    };
                     self.invoke(&callee, args)
                 }
             }
@@ -657,21 +652,6 @@ impl Recorder<'_> {
         }
         Ok(items)
     }
-}
-
-fn positional_args(args: Vec<CompiledExpr>) -> Vec<CompiledExpr> {
-    let mut args = args.into_iter().peekable();
-    let mut positional = Vec::new();
-    while let Some(arg) = args.next() {
-        if matches!(arg, CompiledExpr::Keyword(_)) {
-            if args.peek().is_some_and(|next| !matches!(next, CompiledExpr::Keyword(_))) {
-                args.next();
-            }
-        } else {
-            positional.push(arg);
-        }
-    }
-    positional
 }
 
 fn shape_expr(shape: &[i64]) -> CompiledExpr {
